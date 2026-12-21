@@ -97,6 +97,19 @@ export function substituteBody(text, kind, names, placeholders, values) {
 }
 
 /**
+ * Swaps placeholders in raw bytes (a WebSocket message), escaping each value for `kind`. Works on
+ * bytes, so binary payloads and text split mid-character are safe.
+ */
+export function substituteBytes(buffer, kind, names, placeholders, values) {
+  const encode = BODY_ENCODERS[kind];
+  let out = buffer.toString("latin1");
+  for (const name of names) {
+    out = out.split(placeholders.get(name)).join(Buffer.from(encode(values[name]), "utf8").toString("latin1"));
+  }
+  return Buffer.from(out, "latin1");
+}
+
+/**
  * Swaps placeholders for real values: `names` in headers, `urlNames` in the URL (defaults to the
  * same names). Only call after policy has approved every name.
  */

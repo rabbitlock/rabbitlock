@@ -183,7 +183,7 @@ The chain is verified on the runner, before the summary is written, with a signi
 | `403` with `RabbitLock: NAME is not allowed for this method or path` | Add a `requests` rule, if the agent should be allowed to do it. |
 | `403` with `RabbitLock: use of NAME was not approved` | The secret has `approval: once` or `every`. CI has no approver yet; use `never`. |
 | `tls: failed to verify certificate` or `self-signed certificate in certificate chain` | The tool ignores the CA variables RabbitLock sets. Point it at `$SSL_CERT_FILE`. |
-| A request hangs or fails on an allowed host | The client may need HTTP/2 or WebSockets, which aren't intercepted. See [Limits](/reference/limits). |
+| A request hangs or fails on an allowed host | The client may need WebSockets over HTTP/2, WebSocket compression or another protocol RabbitLock doesn't broker. See [Limits](/reference/limits). |
 
 ## Without the Action
 

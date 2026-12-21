@@ -35,9 +35,11 @@ Tools pass the placeholder around exactly as they would the real token. RabbitLo
 
 It replaces the placeholder only where the secret's [`inject`](/reference/policy#inject) setting allows: headers by default, plus `url` or `body` if listed. A placeholder anywhere else is forwarded unchanged. That's deliberate. An agent told to paste `$GITHUB_TOKEN` into a PR comment posts the placeholder, not the token.
 
+Over HTTP/2 the same applies: the headers, the `:path` (for `url`) and the body of each stream. In a WebSocket, the handshake is treated like a `GET` request, and each message the agent sends counts as a body: its placeholders are swapped only for secrets with `body` in `inject`, after the same host, path and approval checks.
+
 ## The outcomes of a request
 
-For the secrets' hosts, RabbitLock terminates TLS with a certificate from its CA, inspects the request, and re-sends it upstream over normally verified TLS.
+For the secrets' hosts, RabbitLock terminates TLS with a certificate from its CA, inspects the request, and re-sends it upstream over normally verified TLS. The agent may speak HTTP/1.1 or HTTP/2 (negotiated by ALPN). Upstream, RabbitLock offers both too: a host that picks HTTP/2 gets one connection that later requests reuse; any other gets HTTP/1.1. Connection-specific headers are dropped when translating between the two.
 
 | Request | Result | Receipt |
 | --- | --- | --- |
@@ -50,8 +52,14 @@ For the secrets' hosts, RabbitLock terminates TLS with a certificate from its CA
 | Host in `egress`, or any host when `egress` is unset on a laptop | Tunneled untouched; it can only carry placeholders | none |
 | No placeholder in the request to a secret's host | Forwarded unchanged | none |
 | A response that contains a real value | The value is replaced with its placeholder | `scrubbed_response` |
+| WebSocket handshake that passes the checks above, and the host accepts | Upgraded; every message is relayed through RabbitLock | `websocket_open`, then `websocket_close` with frame, message, injection and scrub counts |
+| WebSocket message from the agent with a placeholder for a secret allowed in bodies | Real value swapped in (the first message per secret is receipted) | `injected` |
+| WebSocket message with a placeholder not allowed on this host or path, or whose approval is denied | Both sides are closed with code `1008`; the message is not sent | `blocked_host`, `blocked_request` or `denied_approval` |
+| WebSocket message from the host that contains a real value | The value is replaced with its placeholder, even when split across fragments | counted in `websocket_close` |
 
-The destination used for the policy check and the upstream connection is the host the agent actually connected to (the `CONNECT` target). With a version 2 policy, a request whose `Host` header doesn't match it is blocked. A forged `Host` header can't redirect a secret.
+The destination used for the policy check and the upstream connection is the host the agent actually connected to (the `CONNECT` target). With a version 2 policy, a request whose `Host` header (over HTTP/2, `:authority`, and `host` if also sent) doesn't match it is blocked. A forged `Host` header can't redirect a secret.
+
+WebSocket messages stay uncompressed: RabbitLock removes the `permessage-deflate` offer from the handshake, so it reads exactly what each side reads. Messages up to 1 MiB are inspected whole; larger ones are forwarded unchanged.
 
 ## What the agent's environment contains
 

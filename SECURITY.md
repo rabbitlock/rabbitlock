@@ -23,6 +23,6 @@ RabbitLock is designed against an AI agent that has been prompt-injected and can
 | Agent edits the policy or forges receipts | Protected: out of the agent's reach; receipts are hash-chained and signed |
 | Tampered encrypted secrets file | Protected: integrity checked on every read |
 | Agent misuses a request the policy allows | **Not covered.** Keep rules and token scopes narrow |
-| HTTP/2 and WebSocket traffic to a secret's host | **Not intercepted** (the client fails rather than receiving a secret) |
+| HTTP/2 and WebSocket traffic to a secret's host | Protected: same checks, substitution, scrubbing and receipts as HTTP/1.1; WebSocket messages are inspected in both directions |
 
 Every "Protected" row is covered by tests in `packages/cli/test/`. The CI rows are also exercised by `examples/ci-attack-demo/attack.mjs` under the Action.

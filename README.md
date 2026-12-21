@@ -74,7 +74,7 @@ The Action runs `rabbitlock ci run`, which:
 ## Limits
 
 - Linux runners with root or passwordless sudo, `iptables`, `ip6tables` and `setfacl`. GitHub-hosted Ubuntu runners have them; the Action installs `acl` if `setfacl` is missing.
-- HTTP/1.1 only. HTTP/2 and WebSocket traffic to the secrets' hosts is not intercepted.
+- WebSockets to the secrets' hosts are brokered over HTTP/1.1 Upgrade only (not over HTTP/2) and uncompressed; messages over 1 MiB are forwarded without substitution.
 - Response scrubbing needs uncompressed responses. RabbitLock asks for them; a server that compresses anyway is not scrubbed.
 - Files the runner user made world-readable outside the workspace can be read by the agent.
 - No approver in CI yet. Secrets with `approval: once` or `every` are denied.

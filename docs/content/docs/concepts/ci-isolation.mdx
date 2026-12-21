@@ -84,7 +84,7 @@ For requests to a secret's host, the proxy asks for an uncompressed response (`a
 | Files the runner user made world-readable outside the workspace | The agent user can read world-readable files | Don't write secrets to disk before the guard step; write them owner-only if you must |
 | Values in the workspace shorter than 6 characters, in files over 2 MiB, in `node_modules` or `.git` (other than `.git/config`), or past the first 20,000 files | The pre-run scan skips them | Keep secrets out of the workspace |
 | Compressed responses | A server that compresses anyway isn't scrubbed | Rare on APIs that honour `identity`; reported in [Limits](/reference/limits) |
-| HTTP/2 and WebSockets | Only HTTP/1.1 is intercepted | Planned |
+| WebSockets over HTTP/2, and WebSocket messages over 1 MiB | Only HTTP/1.1 Upgrade is brokered; larger messages aren't substituted | Clients use HTTP/1.1 for WebSockets; send secrets in smaller messages |
 | Self-hosted runners that are not ephemeral | A previous job may have left files the agent can read | Use ephemeral runners |
 | `--isolation none` | The agent runs as the runner user with no firewall and could bypass the proxy | Testing only; the summary warns |
 

@@ -9,7 +9,13 @@ description: What RabbitLock does not do today. Kept current, and every limit is
 | --- | --- | --- |
 | **Authorized misuse** | An agent can do anything the policy allows with a secret: every request matching the host and `requests` rules gets the real value | Narrow `requests` rules and narrowly scoped tokens (in Actions, `permissions:`) |
 | **GraphQL and other single-endpoint APIs** | Rules match the method and path, not the body. `POST /graphql` allows queries and mutations alike | Prefer REST endpoints where you can; rely on the token's own scope |
-| **HTTP/2-only clients, WebSockets** | Not intercepted. HTTP/2 isn't negotiated with intercepted hosts, so clients that need it fail; WebSocket upgrades to those hosts aren't brokered | Planned |
+| **WebSocket over HTTP/2** (RFC 8441) | Not offered. WebSockets to a secret's host work over HTTP/1.1 Upgrade only; clients that can only open them over HTTP/2 fail | Most clients, Node `ws` included, use HTTP/1.1 for WebSockets |
+| **WebSocket compression** | RabbitLock removes the `permessage-deflate` offer so it can read every message. A server that insists on compression refuses the connection | Rare |
+| **WebSocket messages over 1 MiB** | Not substituted: forwarded unchanged, so they carry only the placeholder. Frames over 16 MiB close the connection (1009) | Send secrets in smaller messages |
+| **WebSocket message rules** | A message is checked against the handshake's host and path, as a `GET`; rules can't tell messages on one socket apart | Scope the socket's path narrowly |
+| **HTTP/2 trailers** | Response trailers are forwarded only when both the agent and the host speak HTTP/2; request trailers are dropped | |
+| **gRPC and other binary bodies** | Placeholders in them aren't substituted (only headers, URLs and JSON, form and `text/*` bodies). A real value echoed in a binary response is still replaced, which breaks length-prefixed formats: the call fails rather than leaks | Put credentials in headers (gRPC metadata) |
+| **Upgrades other than WebSocket** | Refused (`501`) on a secret's host. On plain HTTP to other hosts, relayed untouched if `egress` allows | |
 | **Compressed responses** | RabbitLock asks allowed hosts for uncompressed responses. A host that compresses anyway isn't scrubbed, so an echoed value could reach the agent | Rare; planned |
 | **Values shorter than 6 characters** | Not scrubbed from responses, and not looked for in the CI workspace scan | Use real credentials, which are longer |
 | **Bodies over 1 MiB, compressed or multipart** | With `inject: [body]`, not substituted, so they carry only the placeholder (the request fails safely) | Planned |
