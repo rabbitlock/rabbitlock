@@ -8,9 +8,8 @@ import path from "node:path";
 import tls from "node:tls";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
-import forge from "node-forge";
 
-import { createCertificateAuthority, issueLeaf } from "../src/ca.mjs";
+import { createCertificateAuthority, issueLeaf, rsaKeyPair } from "../src/ca.mjs";
 import { planSandbox, protectedPaths } from "../src/sandbox.mjs";
 
 const CLI = new URL("../bin/rabbitlock.mjs", import.meta.url).pathname;
@@ -26,9 +25,8 @@ function startUpstream(dir) {
   const caFile = path.join(dir, "upstream-ca.pem");
   fs.writeFileSync(caFile, ca.certPem);
 
-  const { privateKey } = forge.pki.rsa.generateKeyPair({ bits: 2048, e: 0x10001 });
-  const leafKeys = { privateKey, publicKey: forge.pki.setRsaPublicKey(privateKey.n, privateKey.e) };
-  const keyPem = forge.pki.privateKeyToPem(privateKey);
+  const leafKeys = rsaKeyPair();
+  const keyPem = leafKeys.pem;
   const contexts = Object.fromEntries(
     HOSTS.map((h) => [h, tls.createSecureContext({ key: keyPem, cert: issueLeaf(ca, h, leafKeys) })]),
   );

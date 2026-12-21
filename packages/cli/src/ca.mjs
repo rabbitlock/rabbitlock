@@ -10,7 +10,8 @@ import { ensurePrivateDir, rabbitlockHome, writePrivateFile } from "./paths.mjs"
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-function rsaKeyPair() {
+// Node generates the key: forge-encoded keys are occasionally non-minimal DER, which OpenSSL 3 rejects.
+export function rsaKeyPair() {
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const pem = privateKey.export({ type: "pkcs8", format: "pem" });
   const forgeKey = forge.pki.privateKeyFromPem(pem);
