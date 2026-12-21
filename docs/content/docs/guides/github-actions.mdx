@@ -255,7 +255,7 @@ It fails if any line was edited, removed, added or reordered.
 | `RabbitLock cloud features need the workflow's OIDC token` | With `cloud: true`, add `id-token: write` to the workflow's `permissions:`. |
 | `The repository policy is wider than the org policy` | Narrow the listed fields, or change the org policy. See [Tightening rules](/guides/organizations#tightening-rules). |
 | `tls: failed to verify certificate` or `self-signed certificate in certificate chain` | The tool ignores the CA variables RabbitLock sets. Point it at `$SSL_CERT_FILE`. |
-| A request hangs or fails on an allowed host | The client may need HTTP/2 or WebSockets, which aren't intercepted. See [Limits](/reference/limits). |
+| A request hangs or fails on an allowed host | The client may need WebSockets over HTTP/2, WebSocket compression or another protocol RabbitLock doesn't broker. See [Limits](/reference/limits). |
 
 ## Without the Action
 

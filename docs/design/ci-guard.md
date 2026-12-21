@@ -30,7 +30,7 @@ An AI agent on a CI runner can use the secrets the policy allows, for the reques
 | Send the secret to another host through the proxy | Placeholder only; the proxy injects only for the secret's hosts and rejects non-policy hosts (`blocked_egress`) |
 | Use the secret for an unintended request on an allowed host | `requests` method and path rules (`blocked_request`) |
 | Post the placeholder in a body or URL to an allowed host so the proxy publishes the value | `inject` defaults to `[header]`; bodies and URLs are substituted only when a secret opts in |
-| Make an allowed API echo the value back | Response scrubbing (`scrubbed_response`); the proxy asks for `accept-encoding: identity` |
+| Make an allowed API echo the value back | Response scrubbing (`scrubbed_response`), over HTTP/1.1 and HTTP/2 and in WebSocket messages; the proxy asks for `accept-encoding: identity` and strips the WebSocket compression offer |
 | Write `GITHUB_ENV` / `GITHUB_PATH` to affect later steps, or read runner tokens | Never passed (`isForbiddenEnv`), and their directory (`RUNNER_TEMP`) is denied |
 | Edit receipts to hide attempts | Receipts are outside the agent's reach, hash-chained and signed with a per-run key |
 
@@ -83,7 +83,7 @@ The secrets are set by the workflow as the guard step's `env:`; composite action
 ## Known limits
 
 - Linux only; needs root or passwordless sudo, `iptables`, `ip6tables`, `setfacl`, `useradd`.
-- HTTP/1.1 only for intercepted hosts (ALPN offers `http/1.1`); WebSocket upgrades are not brokered.
+- Intercepted hosts speak HTTP/1.1 or HTTP/2 (ALPN offers `h2` and `http/1.1` on both sides). WebSockets are brokered over HTTP/1.1 Upgrade only (no RFC 8441), uncompressed; messages over 1 MiB are forwarded without substitution and frames over 16 MiB close the connection. Request trailers are dropped; response trailers pass only HTTP/2 to HTTP/2.
 - Scrubbing needs an uncompressed response; values shorter than 6 characters are not scrubbed.
 - World-readable files outside the workspace are readable by the agent user. Non-ephemeral self-hosted runners may hold files from earlier jobs.
 - The workspace scan is bounded (see step 4).

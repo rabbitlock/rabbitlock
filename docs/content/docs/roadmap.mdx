@@ -1,47 +1,18 @@
 ---
 title: Roadmap
-description: What RabbitLock does today, what comes next, and in what order. Nothing here is shipped until a release says so.
+description: What has shipped, and what is left before 1.0.
 ---
 
 RabbitLock: **secrets your AI agents can use but can't steal.** It starts with AI agents running in CI, GitHub Actions first: there, agents read text anyone can write while holding real credentials.
 
-Planned items have no dates. They ship in the order below. The [changelog](/changelog) records what actually shipped, and every new protection comes with an attack it's tested against.
+The [changelog](/changelog) records each release in detail. Every protection comes with an attack it's tested against.
 
-## In 0.5.0 (released 2026-12-21)
+## Shipped
 
-- **The agent guard Action and `rabbitlock ci run`:** the agent runs as an unprivileged user with no sudo, its network limited by iptables to RabbitLock's proxy, with an allowlisted environment and placeholders for every secret, including `GITHUB_TOKEN`, git and `gh`. It refuses persisted checkout credentials.
-- **Per-request policy:** for each secret, hosts, methods and paths, and where in the request it may be injected (headers by default). An `egress` allowlist for everything else.
-- **Response scrubbing:** real values echoed back by an allowed API are replaced with their placeholders.
-- **Signed receipts** of every decision, in the job summary and as an artifact, exportable as JSONL, OpenTelemetry and OCSF.
-- **An attack demo:** a simulated prompt-injected agent and workflows that run it with and without RabbitLock.
-- **On your laptop:** `rabbitlock run` with encrypted storage, an OS sandbox, and approvals through a dialog, the terminal or a signed webhook.
+- **0.6.0**: audit mode and policy generation, `ci init` templates for Claude Code, Codex CLI, Gemini CLI, OpenCode and Aider, approvals for blocked requests from a PR comment or a passkey page, HTTP/2 and WebSocket, self-hosted runners, offline receipt verification, and for organizations a GitHub App with org policy, short-lived tokens per job, central receipts and detection of unguarded agent workflows.
+- **0.5.0**: the agent guard Action and `rabbitlock ci run`, per-request policy, response scrubbing, signed receipts. See the [changelog](/changelog).
 
-## Next: first release and the public demo
-
-- Publish `@rabbitlock/cli` 0.5.0 and tag the Action, so `uses: rabbitlock/rabbitlock/agent-guard@v0` works from any repository.
-- Run the attack demo in a public repository, unguarded and guarded, and publish both job summaries.
-- Run Claude Code reviewing pull requests under the Action, with an injected issue, and publish the result.
-- Work with teams running agents in CI on their real workflows. What they hit decides the order of the next section.
-
-## Then: usable by a real team
-
-- **Audit mode and policy generation:** run once recording everything except leaks of real values, then generate the tightest policy that allows what the agent actually did.
-- **Approvals for blocked requests:** a maintainer approves one specific blocked request from a PR comment or a passkey page. The approval is bound to the exact method, host, path and body, has a timeout, and denies by default.
-- **Policy templates** for Claude Code, Codex CLI, Gemini CLI, OpenCode and Aider, and `rabbitlock ci init --agent <name>`.
-- **HTTP/2 and WebSocket interception.**
-- **Self-hosted runners:** documented requirements, including ephemeral runners and Actions Runner Controller.
-- **A GitHub Marketplace listing** for the Action.
-- **Verifying receipts after the run:** print the run's public key and checkpoint in the job summary, and verify a downloaded receipts artifact against them.
-
-## Then: for organizations
-
-- **A GitHub App** that finds workflows running agents without the guard.
-- **One policy for every repository** in an organization, which a repository can only make stricter.
-- **Short-lived, narrower credentials:** a GitHub App token per job with only the permissions the policy needs, and cloud credentials through OIDC, still kept out of the agent.
-- **Receipts collected in one place**, with search, retention and export.
-- **Approval routing** to the code owners of the touched paths, or a named team.
-
-## 1.0
+## Toward 1.0
 
 - An external security audit of the proxy, the isolation and the receipts, and fuzzing of the policy, header and body parsers.
 - A CA per run limited to the policy's hosts.
@@ -53,7 +24,7 @@ Planned items have no dates. They ship in the order below. The [changelog](/chan
 ## Later, if there's demand
 
 - GitLab CI and other CI systems.
-- Single sign-on, SIEM streaming and long retention.
+- Single sign-on, SIEM streaming and longer retention for organizations, built with Enterprise customers.
 - More for laptop agents, beyond keeping `rabbitlock run` working.
 
 ## Not planned

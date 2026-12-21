@@ -1,7 +1,25 @@
 ---
 title: Changelog
-description: Releases and what's planned next.
+description: What each release changed.
 ---
+
+## 0.6.0 (2026-12-21)
+
+### Added
+
+- **Audit mode** (`ci run --audit`, Action input `audit`): the run keeps isolation, placeholders, scrubbing and each secret's hosts and `inject`, blocks nothing else the policy would block, and records it as `audit_would_block`. See [Generating a policy from a run](/reference/policy#generating-a-policy-from-a-run).
+- **Policy generation**: `rabbitlock ci policy --from-receipts` writes the tightest policy that allows what a recorded run did.
+- **Templates**: `rabbitlock ci init --agent claude-code|codex|gemini-cli|opencode|aider` writes `.github/rabbitlock.yml` and an example workflow.
+- **Approvals in CI**: requests that need a person (`approval: once|every`, and with `approvals.out_of_policy: ask`, requests the method/path rules block) are held and asked on the PR or issue (`/rabbitlock approve <id>`, by someone with write access) or on the passkey page at rabbitlock.com. Approvals are bound to the secret, method, host, port, path and body hash. See [Approvals](/guides/approvals#in-ci).
+- **Organizations** (`cloud: true`, needs `permissions: id-token: write` and the RabbitLock GitHub App): an org policy in the org's `.github` repository that repository policies can only tighten, short-lived GitHub tokens minted per job, central signed receipts, and detection of agent workflows without the guard. See [Organizations](/guides/organizations).
+- **HTTP/2** to the agent and to upstreams, and **WebSocket** (HTTP/1.1 Upgrade) with placeholder substitution in messages where `inject` includes `body` and scrubbing of upstream messages.
+- **Self-hosted runners**: containers, Alpine/BusyBox, runners running as root, hosts without IPv6, and persistent runners (cleanup of leftovers from crashed runs). See [Self-hosted runners](/guides/self-hosted-runners).
+- **Offline receipt verification**: `rabbitlock receipts verify --key K --checkpoint H`; the Action uploads the public key and checkpoint with the receipts.
+
+### Fixed
+
+- Every `ci run` left an empty firewall chain behind (the jump to it was removed, so isolation was not weakened).
+- Test keys are generated with Node instead of node-forge, whose keys OpenSSL sometimes rejects.
 
 ## 0.5.0 (2026-12-21)
 
@@ -75,7 +93,3 @@ First public release of the `rabbitlock` CLI.
 - Agent sandbox by default: `sandbox-exec` on macOS, `bwrap` on Linux, Claude Code's own sandbox for `claude`
 - Encrypted secrets in git (SOPS format, hybrid X25519 + ML-KEM-768 recipients), shareable with teammates
 - `rabbitlock ca trust` for Go tools on macOS
-
-## Planned
-
-See the [roadmap](/roadmap).

@@ -40,7 +40,8 @@ Node.js 20 or newer is required everywhere.
 
 | Tool | Status |
 | --- | --- |
-| curl | Tested |
+| curl | Tested, over HTTP/1.1 and HTTP/2 (`--http2`, `--http2-prior-knowledge`) |
+| Node `http2` and `ws` (WebSocket) | Tested |
 | git over HTTPS (including Basic auth) | Tested; in CI, through RabbitLock's credential helper |
 | Node `fetch` | Tested; needs Node 22.21+ or 24.5+ (RabbitLock sets `NODE_USE_ENV_PROXY=1`) |
 | Python `requests` / `urllib` | Expected to work via `REQUESTS_CA_BUNDLE` / `SSL_CERT_FILE`; untested |
@@ -51,7 +52,10 @@ Node.js 20 or newer is required everywhere.
 | | Status |
 | --- | --- |
 | HTTPS over HTTP/1.1 | Supported |
-| Plain HTTP | Forwarded if the host is allowed, never injected |
-| HTTP/2-only clients | Not intercepted |
-| WebSockets | Not intercepted |
+| HTTPS over HTTP/2 | Supported. The proxy offers `h2` and `http/1.1` to the agent, and talks HTTP/2 to a host that negotiates it (one reused connection per host), HTTP/1.1 otherwise |
+| WebSockets (`wss://`) to a secret's host | Supported over HTTP/1.1 Upgrade: the handshake gets the same checks as a `GET`, messages are inspected in both directions |
+| WebSockets over HTTP/2 (RFC 8441) | Not supported; clients use HTTP/1.1 for them |
+| WebSockets to other hosts | `wss://`: tunneled untouched if `egress` allows. `ws://`: relayed if `egress` allows, never injected |
+| gRPC | Forwarded over HTTP/2 with trailers; credentials in metadata (headers) only; untested with real gRPC clients |
+| Plain HTTP | Forwarded if the host is allowed, never injected. Cleartext HTTP/2 (h2c) isn't spoken |
 | Anything other than HTTP(S) through the proxy (SSH, databases, DNS) | CI: blocked by the firewall. Laptop: not brokered |

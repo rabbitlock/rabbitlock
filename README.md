@@ -79,7 +79,7 @@ With the RabbitLock GitHub App and `permissions: id-token: write` (required for 
 ## Limits
 
 - Linux runners with root or passwordless sudo, `iptables` and `setfacl` (and `NET_ADMIN` in containers). GitHub-hosted Ubuntu runners have them; the Action installs `acl` if `setfacl` is missing. Self-hosted runners, containers and Actions Runner Controller: see the [self-hosted runners guide](https://rabbitlock.com/docs/guides/self-hosted-runners).
-- HTTP/1.1 only. HTTP/2 and WebSocket traffic to the secrets' hosts is not intercepted.
+- WebSockets to the secrets' hosts are brokered over HTTP/1.1 Upgrade only (not over HTTP/2) and uncompressed; messages over 1 MiB are forwarded without substitution.
 - Response scrubbing needs uncompressed responses. RabbitLock asks for them; a server that compresses anyway is not scrubbed.
 - Files the runner user made world-readable outside the workspace can be read by the agent.
 - Approvals in CI need a run started by a PR or issue (for comments), or `cloud: true` (for the passkey page). Otherwise they're denied.

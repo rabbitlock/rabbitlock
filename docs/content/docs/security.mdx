@@ -24,7 +24,7 @@ RabbitLock is designed against one adversary first: **an AI agent that has been 
 | Files outside the workspace that are world-readable | **Your part** | Don't write secrets to disk before the guard step |
 | Tokens broader than the job needs | **Your part** | Narrow `permissions:` and `requests` rules |
 | The agent misuses a request the policy allows | **Not covered** | RabbitLock decides which requests get a secret, not what they do |
-| HTTP/2 or WebSocket traffic to a secret's host | **Not covered yet** | Not intercepted; the client fails rather than receiving a secret |
+| HTTP/2 or WebSocket traffic to a secret's host | **Protected** | Same checks, substitution, scrubbing and receipts as HTTP/1.1; WebSocket messages are inspected in both directions |
 
 ## Threat model on your laptop (`rabbitlock run`)
 
