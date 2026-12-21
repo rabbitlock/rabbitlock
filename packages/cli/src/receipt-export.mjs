@@ -27,14 +27,13 @@ function attributes(fields) {
 
 function outcome(entry) {
   if (entry.decision.startsWith("blocked_") || entry.decision === "denied_approval") return "deny";
-  if (entry.decision === "platform_event" && entry.platformOutcome) return entry.platformOutcome;
-  if (entry.decision === "injected" || entry.decision === "approval_granted") return "allow";
+  if (entry.decision === "injected" || entry.decision === "approval_granted" || entry.decision === "scrubbed_response") return "allow";
   return undefined;
 }
 
 function failed(entry) {
   return entry.decision === "upstream_error" || entry.decision === "session_error" ||
-    entry.status === "unverified" || (Number.isInteger(entry.exitCode) && entry.exitCode !== 0) ||
+    (Number.isInteger(entry.exitCode) && entry.exitCode !== 0) ||
     (Number.isInteger(entry.status) && entry.status >= 400);
 }
 
@@ -64,12 +63,9 @@ function otlpEntry(entry) {
       "rabbitlock.receipt.decision": entry.decision,
       "rabbitlock.receipt.session": entry.session,
       "rabbitlock.receipt.signed": entry.version === 1,
-      "rabbitlock.target": entry.target,
       "rabbitlock.policy.outcome": policyOutcome,
       "rabbitlock.approval.channel": entry.approval?.channel,
       "rabbitlock.approval.actor": entry.approval?.actor,
-      "rabbitlock.platform.event_id": entry.sourceEventId,
-      "rabbitlock.platform.group_id": entry.sourceGroupId,
       "server.address": entry.host,
       "server.port": entry.port,
       "http.request.method": entry.method,
@@ -88,14 +84,12 @@ function otlp(entries) {
 }
 
 function entityActivity(entry) {
-  switch (entry.platformAction ?? entry.action ?? entry.decision) {
+  switch (entry.action ?? entry.decision) {
     case "generated":
     case "create":
       return 1;
-    case "config_check":
     case "read":
       return 2;
-    case "config_apply":
     case "update":
       return 3;
     case "delete":
@@ -113,7 +107,7 @@ function endpoint(host, port) {
 }
 
 function classification(entry) {
-  if (entry.host && entry.method && entry.decision !== "platform_event") {
+  if (entry.host && entry.method) {
     const activity = METHODS.get(entry.method) ?? 99;
     return [4, 4002, activity, {
       ...(activity === 99 && { activity_name: entry.method }),
@@ -125,23 +119,10 @@ function classification(entry) {
       ...(Number.isInteger(entry.status) && { http_response: { code: entry.status } }),
     }];
   }
-  if (entry.sourceKind === "network_policy" || entry.sourceKind === "network_snapshot") {
-    const activity_name = entry.sourceKind === "network_snapshot" ? "Network Policy Snapshot" : "Network Policy Decision";
-    if (!entry.host && !entry.sourceEndpointId) {
-      return [3, 3004, 99, { activity_name, entity: { name: "Network Policy" } }];
-    }
-    return [4, 4001, 99, {
-      activity_name,
-      ...(entry.host && { dst_endpoint: endpoint(entry.host, entry.port) }),
-      ...(entry.sourceEndpointId && { src_endpoint: { uid: entry.sourceEndpointId } }),
-      ...(entry.requestCount > 0 && { count: entry.requestCount }),
-      ...(entry.firstSeen && { start_time: Date.parse(entry.firstSeen), end_time: Date.parse(entry.sourceTime) }),
-    }];
-  }
   if (["session_start", "session_end", "session_error"].includes(entry.decision)) {
     return [6, 6002, entry.decision === "session_start" ? 3 : 4, { app: product }];
   }
-  const name = entry.platformResource ?? (entry.decision === "generated" ? "Credential" : "Credential Policy");
+  const name = entry.decision === "generated" ? "Credential" : "Credential Policy";
   return [3, 3004, entityActivity(entry), { entity: { name } }];
 }
 
@@ -151,7 +132,7 @@ function ocsfEntry(entry) {
   const policyOutcome = outcome(entry);
   const failure = failed(entry);
   const denied = policyOutcome === "deny";
-  const succeeded = policyOutcome === "allow" || entry.status === "current" || entry.exitCode === 0
+  const succeeded = policyOutcome === "allow" || entry.exitCode === 0
     || (Number.isInteger(entry.status) && entry.status >= 200 && entry.status < 300);
   const status = failure || denied ? 2 : succeeded ? 1 : 0;
   return {
@@ -165,7 +146,7 @@ function ocsfEntry(entry) {
       version: OCSF_VERSION,
       product,
       ...((policyOutcome === "allow" || denied) && { profiles: ["security_control"] }),
-      event_code: entry.platformEvent ?? entry.decision,
+      event_code: entry.decision,
       ...(entry.logId && { uid: `${entry.logId}:${entry.sequence}` }),
     },
     ...details,

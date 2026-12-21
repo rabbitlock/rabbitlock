@@ -47,7 +47,7 @@ async function readDecision(response) {
 function parseDecision(bytes, requestId, allowedDecisions) {
   try {
     const { version, requestId: replyId, decision, actor, channel = "webhook", ...extra } = JSON.parse(bytes.toString("utf8"));
-    const validChannel = channel === "webhook" || (channel === "slack" && /^slack:T[A-Z0-9]+:[UW][A-Z0-9]+$/.test(actor));
+    const validChannel = channel === "webhook";
     if (version === 1 && replyId === requestId && allowedDecisions.includes(decision) &&
       typeof actor === "string" && /^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/.test(actor) &&
       actor.trim() === actor && validChannel && !Object.keys(extra).length) return { decision, actor, channel };

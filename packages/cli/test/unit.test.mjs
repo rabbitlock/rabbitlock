@@ -42,7 +42,7 @@ test("detects and substitutes Bearer, Basic and URL placeholders", () => {
 
 test("policy validation rejects malformed entries instead of guessing", () => {
   const ok = parsePolicy("secrets:\n  GH:\n    hosts: [API.GitHub.com, '*.example.com']\n", "/repo/rabbitlock.agent.yaml");
-  assert.deepEqual(ok.secrets.GH, { hosts: ["api.github.com", "*.example.com"], approval: "never" });
+  assert.deepEqual(ok.secrets.GH, { hosts: ["api.github.com", "*.example.com"], approval: "never", inject: ["header"] });
   assert.equal(ok.secretsFile, "/repo/secrets.sops.json");
 
   assert.throws(() => parsePolicy("secrets:\n  gh:\n    hosts: [a.com]\n", "/p"), /must match/);

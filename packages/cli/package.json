@@ -1,7 +1,7 @@
 {
   "name": "@rabbitlock/cli",
-  "version": "0.4.2",
-  "description": "One credential policy for every coding agent: per-key host allowlists, approvals and receipts. The agent only holds placeholders.",
+  "version": "0.5.0",
+  "description": "Secrets your AI agents can use but can't steal: placeholders, per-request policy, an isolated CI runner mode and signed receipts.",
   "type": "module",
   "bin": {
     "rabbitlock": "bin/rabbitlock.mjs"
@@ -40,6 +40,9 @@
     "proxy",
     "claude-code",
     "codex",
+    "github-actions",
+    "ci",
+    "prompt-injection",
     "security"
   ],
   "homepage": "https://rabbitlock.com/docs",

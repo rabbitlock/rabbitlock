@@ -357,11 +357,14 @@ test("broker injects only for allowed hosts, gates approvals, and never leaks va
     `secrets:
   GOOD_TOKEN:
     hosts: [api.rabbitlock.test]
+    inject: [header, url, body]
   GATED_TOKEN:
     hosts: [api.rabbitlock.test]
     approval: every
+    inject: [header, url, body]
   BILLING_TOKEN:
     hosts: [billing.rabbitlock.test]
+    inject: [header, url, body]
 `,
   );
 
@@ -493,7 +496,7 @@ test("agent provisions an admin with a generated password it never sees", { skip
   const upstream = await startUpstream(dir);
   fs.writeFileSync(
     path.join(dir, "rabbitlock.agent.yaml"),
-    "secrets:\n  ADMIN_PASSWORD:\n    hosts: [api.rabbitlock.test]\n",
+    "secrets:\n  ADMIN_PASSWORD:\n    hosts: [api.rabbitlock.test]\n    inject: [body]\n",
   );
   const baseEnv = Object.fromEntries(
     Object.entries(process.env).filter(([k]) => !/^(no_proxy|https?_proxy|all_proxy)$/i.test(k) && !k.startsWith("RABBITLOCK_")),

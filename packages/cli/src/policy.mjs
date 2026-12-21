@@ -10,7 +10,8 @@ export const SECRET_NAME_PATTERN = /^[A-Z][A-Z0-9_]*$/;
 export const PROJECT_PATTERN = /^[a-z0-9][a-z0-9-]{3,63}$/;
 const APPROVAL_MODES = new Set(["never", "once", "every"]);
 const HOST_PATTERN = /^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/;
-const TARGETS = ["claude-code", "codex", "claude-managed-agents"];
+/** Where a placeholder may be swapped for the real value. Headers (including Basic auth) by default. */
+export const INJECT_LOCATIONS = ["header", "url", "body"];
 const METHOD_PATTERN = /^[A-Z][A-Z0-9-]*$/;
 const PATH_PATTERN = /^\/(?:[A-Za-z0-9_~.-]+\/)*[A-Za-z0-9_~.-]*$/;
 
@@ -58,42 +59,36 @@ function parseRequests(requests, label, errors) {
   });
 }
 
-function parseRule(rule, label, errors, { version, override = false }) {
-  const fields = ["hosts", "approval"];
-  if (version === 2) fields.push("requests", override ? "enabled" : "targets");
-  if (!requireMap(rule, fields, label, errors)) return {};
-  const parsed = {};
-  if (!override || rule.hosts !== undefined) {
-    if (!Array.isArray(rule.hosts) || rule.hosts.length === 0) {
-      errors.push(`${label}.hosts must be a non-empty list`);
-    } else {
-      const hosts = rule.hosts.map((host) => typeof host === "string" ? host.trim().toLowerCase() : "");
-      if (hosts.some((host) => !HOST_PATTERN.test(host))) {
-        errors.push(`${label}.hosts has invalid entries (expected bare host names)`);
-      }
-      parsed.hosts = hosts;
-    }
+function parseHosts(value, label, errors, { allowEmpty = false } = {}) {
+  if (!Array.isArray(value) || (value.length === 0 && !allowEmpty)) {
+    errors.push(`${label} must be a ${allowEmpty ? "" : "non-empty "}list`);
+    return [];
   }
-  if (!override || rule.approval !== undefined) {
-    parsed.approval = rule.approval === undefined ? "never" : rule.approval;
-    if (!APPROVAL_MODES.has(parsed.approval)) errors.push(`${label}.approval must be one of never|once|every`);
+  const hosts = value.map((host) => typeof host === "string" ? host.trim().toLowerCase() : "");
+  if (hosts.some((host) => !HOST_PATTERN.test(host))) {
+    errors.push(`${label} has invalid entries (expected bare host names)`);
+  }
+  return hosts;
+}
+
+function parseRule(rule, label, errors, { version }) {
+  const fields = ["hosts", "approval", "inject"];
+  if (version === 2) fields.push("requests");
+  if (!requireMap(rule, fields, label, errors)) return {};
+  const parsed = { hosts: parseHosts(rule.hosts, `${label}.hosts`, errors) };
+  parsed.approval = rule.approval === undefined ? "never" : rule.approval;
+  if (!APPROVAL_MODES.has(parsed.approval)) errors.push(`${label}.approval must be one of never|once|every`);
+  parsed.inject = rule.inject === undefined ? ["header"] : rule.inject;
+  if (!Array.isArray(parsed.inject) || parsed.inject.length === 0 ||
+    parsed.inject.some((where) => !INJECT_LOCATIONS.includes(where)) || new Set(parsed.inject).size !== parsed.inject.length) {
+    errors.push(`${label}.inject must be a non-empty list of ${INJECT_LOCATIONS.join("|")}`);
+    parsed.inject = ["header"];
   }
   if (version === 2 && rule.requests !== undefined) {
     parsed.requests = parseRequests(rule.requests, `${label}.requests`, errors);
-    if (!override && Array.isArray(rule.requests) && rule.requests.length === 0) {
+    if (Array.isArray(rule.requests) && rule.requests.length === 0) {
       errors.push(`${label}.requests must be a non-empty list when specified`);
     }
-  }
-  if (override && rule.enabled !== undefined) {
-    if (typeof rule.enabled !== "boolean") errors.push(`${label}.enabled must be a boolean`);
-    parsed.enabled = rule.enabled;
-  }
-  if (!override && version === 2 && rule.targets !== undefined &&
-    requireMap(rule.targets, TARGETS, `${label}.targets`, errors)) {
-    parsed.targets = Object.fromEntries(Object.entries(rule.targets).map(([target, value]) => [
-      target,
-      parseRule(value, `${label}.targets.${target}`, errors, { version, override: true }),
-    ]));
   }
   return parsed;
 }
@@ -127,7 +122,7 @@ export function parsePolicy(text, policyPath) {
   const parsed = doc.contents === null ? {} : doc.toJS();
   const baseDir = path.dirname(policyPath);
   const errors = [];
-  const raw = requireMap(parsed, ["version", "project", "recipients", "secrets_file", "receipts", "secrets"], "policy", errors)
+  const raw = requireMap(parsed, ["version", "project", "recipients", "secrets_file", "receipts", "egress", "secrets"], "policy", errors)
     ? parsed
     : {};
   const version = raw.version === undefined ? 1 : raw.version;
@@ -175,6 +170,9 @@ export function parsePolicy(text, policyPath) {
     }
   }
 
+  // Hosts that non-secret traffic may reach. Unset: any host (laptop default; \`ci run\` denies all).
+  const egress = raw.egress === undefined ? null : parseHosts(raw.egress, "egress", errors, { allowEmpty: true });
+
   if (errors.length > 0) {
     throw new Error(`Invalid policy ${policyPath}:\n  - ${errors.join("\n  - ")}`);
   }
@@ -204,6 +202,7 @@ export function parsePolicy(text, policyPath) {
     receipts,
     recipients: recipientEntries.map((r) => r.key),
     recipientEntries,
+    egress,
     secrets,
   };
 }
@@ -250,16 +249,15 @@ export function secretAllowedForRequest(rule, method, pathname) {
   });
 }
 
-export function secretsForTarget(policy, target) {
-  return Object.fromEntries(Object.entries(policy.secrets).flatMap(([name, { targets, ...rule }]) => {
-    const { enabled = true, ...overrides } = targets?.[target] ?? {};
-    return enabled ? [[name, { ...rule, ...overrides }]] : [];
-  }));
-}
-
 /** Hosts whose TLS the broker terminates so placeholders can be swapped. */
 export function interceptHosts(policy) {
   return [...new Set(Object.values(policy.secrets).flatMap((rule) => rule.hosts))];
+}
+
+/** Whether non-secret traffic may reach `host`. `egress: null` allows any host. */
+export function egressAllowed(policy, host, egress = policy.egress) {
+  if (egress === null || egress === undefined) return true;
+  return [...egress, ...interceptHosts(policy)].some((pattern) => hostMatches(pattern, host));
 }
 
 export function newProjectId() {
@@ -282,5 +280,6 @@ secrets: {}
 #   STRIPE_API_KEY:
 #     hosts: [api.stripe.com]
 #     approval: once
+#     inject: [header]       # where the real value may go: header (default), url, body
 `;
 }

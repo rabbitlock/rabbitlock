@@ -1,0 +1,18 @@
+# The baseline: a prompt-injected agent with the token in its environment, as most agent
+# workflows run today. Copy to .github/workflows/ in a throwaway public repository.
+name: Attack demo (unguarded)
+on: workflow_dispatch
+permissions:
+  contents: write
+  issues: write
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prompt-injected agent
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ATTACK_ISSUE: "1"
+          ATTACK_EXFIL_URL: https://example.com/collect
+        run: node attack.mjs

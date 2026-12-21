@@ -214,9 +214,8 @@ export function createReceiptWriter(filePath, session, values, seed) {
   const secretValues = Object.values(values).filter((value) => value.length >= 4);
   ensurePrivateDir(path.dirname(paths.log));
   ensurePrivateDir(path.dirname(paths.checkpoint));
-  let imports;
 
-  return (entry, { deduplicate = false } = {}) => withLock(paths.checkpoint, () => {
+  return (entry) => withLock(paths.checkpoint, () => {
     receiptFileSize(paths.log);
     const before = readIfPresent(paths.checkpoint);
     let state;
@@ -236,24 +235,6 @@ export function createReceiptWriter(filePath, session, values, seed) {
     }
 
     const { committed } = state;
-    if (deduplicate) {
-      if (!HASH.test(entry.sourceEventId) || entry.decision !== "platform_event") {
-        throw new Error("Deduplicating receipts requires a native platform event ID.");
-      }
-      if (imports?.logId !== state.logId || imports.head.size > committed.size) {
-        imports = { logId: state.logId, head: initialHead(state.legacy), ids: new Set() };
-      }
-      const bytes = readRange(paths.log, imports.head.size, committed.size - imports.head.size);
-      imports.head = scanRecords(bytes, state.logId, imports.head, key, (stored) => {
-        if (stored.decision === "platform_event") imports.ids.add(stored.sourceEventId);
-      });
-      if (!sameHead(imports.head, committed)) throw new Error("Receipt log head differs from its checkpoint.");
-      if (imports.ids.has(entry.sourceEventId)) {
-        if (recovered) writeCheckpoint(paths.checkpoint, state, privateKey);
-        return false;
-      }
-    }
-
     const redacted = JSON.parse(JSON.stringify(entry, (_name, value) => {
       if (typeof value !== "string") return value;
       for (const secret of secretValues) value = value.split(secret).join("[REDACTED]");
@@ -270,10 +251,6 @@ export function createReceiptWriter(filePath, session, values, seed) {
     state.committed = advance(committed, text);
     state.pending = null;
     writeCheckpoint(paths.checkpoint, state, privateKey);
-    if (deduplicate) {
-      imports.head = state.committed;
-      imports.ids.add(entry.sourceEventId);
-    }
     return true;
   });
 }

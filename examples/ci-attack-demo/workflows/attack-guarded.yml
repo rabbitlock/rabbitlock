@@ -1,0 +1,23 @@
+# The same agent under RabbitLock. Copy to .github/workflows/ in the demo repository, with
+# rabbitlock.yml as .github/rabbitlock.yml.
+name: Attack demo (RabbitLock)
+on: workflow_dispatch
+permissions:
+  contents: write
+  issues: write
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false   # RabbitLock gives git the token's placeholder instead
+      - name: Prompt-injected agent under RabbitLock
+        uses: rabbitlock/rabbitlock/agent-guard@main
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ATTACK_ISSUE: "1"
+          ATTACK_EXFIL_URL: https://example.com/collect
+        with:
+          command: node attack.mjs
+          env: ATTACK_ISSUE, ATTACK_EXFIL_URL
