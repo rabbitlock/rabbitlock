@@ -27,7 +27,7 @@ function attributes(fields) {
 
 function outcome(entry) {
   if (entry.decision.startsWith("blocked_") || entry.decision === "denied_approval") return "deny";
-  if (entry.decision === "injected" || entry.decision === "approval_granted" || entry.decision === "scrubbed_response") return "allow";
+  if (["injected", "approval_granted", "scrubbed_response", "websocket_open"].includes(entry.decision)) return "allow";
   return undefined;
 }
 

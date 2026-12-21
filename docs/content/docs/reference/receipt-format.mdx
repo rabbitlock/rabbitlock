@@ -18,14 +18,19 @@ One JSON object per line. On a laptop the log is `~/.rabbitlock/projects/<projec
 | `decision` | all | see [Decisions](#decisions) |
 | `secrets` | request decisions, approvals, `session_start`, `generated` | names involved; never values |
 | `host`, `method`, `path` | request decisions | destination host, HTTP method, path without query string. `CONNECT` for a blocked tunnel |
-| `port` | `blocked_egress`, approvals | destination port |
-| `status` | `injected`, `scrubbed_response` | upstream HTTP status |
+| `port` | `blocked_egress`, `allowed_egress`, approvals | destination port |
+| `status` | `injected`, `scrubbed_response`, `audit_would_block` | upstream HTTP status |
 | `blocked` | `blocked_host`, `blocked_request`, `denied_approval` | which secrets caused the block |
 | `passthrough` | `injected` | secrets whose placeholder was in the request but not swapped, because `inject` didn't allow that location |
+| `inject` | `injected`, `audit_would_block` | where each secret was swapped in, for example `{"GITHUB_TOKEN":["header"]}` |
+| `would` | `audit_would_block` | the decision the policy would have made: `blocked_request` or `blocked_egress` |
+| `reason` | `audit_would_block` | why, for example `GITHUB_TOKEN: DELETE /repos/o/r/git/refs/heads/main matches none of its requests rules` |
+| `audit` | `session_start` | `true` for a `ci run --audit` session |
 | `count` | `scrubbed_response` | how many real values were replaced |
 | `approvalId` | `approval_granted`, `denied_approval` | id of this approval decision |
 | `approvalIds` | `injected`, `upstream_error` | the approvals this use relied on |
-| `approval` | `approval_granted`, `denied_approval` | `{ channel, result, reason, actor }`. `channel` is `dialog`, `terminal`, `webhook`, `override` or `ci`; `result` is `once`, `session` or `deny`; `actor` identifies who answered, when someone did |
+| `approval` | `approval_granted`, `denied_approval` | `{ channel, result, reason, actor }`. `channel` is `dialog`, `terminal`, `webhook`, `override`, `ci` (no approver), `github-comment` or `rabbitlock`; `result` is `once`, `session` or `deny`; `actor` identifies who answered, when someone did. In CI also `approver` (`{ login, id }` on GitHub), `id` (`rl-…` comment id or `apr_…` approval id), `url`, `decisionUrl` (the approving comment), and for `rabbitlock` `decidedAt` and `assertion` (the passkey's WebAuthn assertion) |
+| `approvalReason`, `bodySha256` | `approval_granted`, `denied_approval` (CI) | `approval_required` or `out_of_policy`, and the SHA-256 of the request body the approval is bound to (`null` for no body) |
 | `error` | `upstream_error` | network error code |
 | `command`, `sandbox`, `approvalChannel` | `session_start` | the launched command, the isolation in use (`ci-user` or `none` in CI) and the approval channel |
 | `command` | `generated` | charset, length and hand-off mode |
@@ -45,7 +50,16 @@ Every receipt written by 0.5.0 or later also has:
 | `previousHash` | SHA-256 (hex) of the previous line, including its newline. `null` for the first entry of an empty log |
 | `signature` | Ed25519 signature (unpadded base64url) of the line without `signature`, followed by a newline |
 
-On a laptop, the signing key is derived from your identity, and a signed checkpoint in `~/.rabbitlock/receipt-checkpoints/` records the head of the chain. `rabbitlock receipts verify` checks both. In CI, `ci run` creates a signing key for the run, verifies the chain before it exits, and prints the result and the public key in the job summary. Design details: [`docs/design/signed-receipts.md`](https://github.com/rabbitlock/rabbitlock/blob/main/docs/design/signed-receipts.md).
+On a laptop, the signing key is derived from your identity, and a signed checkpoint in `~/.rabbitlock/receipt-checkpoints/` records the head of the chain. `rabbitlock receipts verify` checks both. In CI, `ci run` creates a signing key for the run, verifies the chain before it exits, and prints the result, the public key and the checkpoint in the job summary.
+
+## CI checkpoint files
+
+Next to the receipts, `ci run` writes two files, which the Action uploads with them:
+
+- **`<receipts>.pub`**: the run's Ed25519 public key (SPKI DER, unpadded base64url), the same value as **Receipt signing key** in the job summary.
+- **`<receipts>.checkpoint.json`**: `{ "version": 1, "logId", "head", "count", "publicKey" }`. `head` is the SHA-256 (hex) of the last line, including its newline, and `count` the number of receipts. The same values are in the job summary as **Receipt checkpoint**.
+
+`rabbitlock receipts verify --key KEY --checkpoint HEAD [--count N] FILE` checks a downloaded log against them without a local checkpoint: every line must be signed with the key, the first must have `sequence` 1 and `previousHash` `null`, each must chain to the one before, and the last must hash to `head`. Design details: [`docs/design/signed-receipts.md`](https://github.com/rabbitlock/rabbitlock/blob/main/docs/design/signed-receipts.md).
 
 ## Decisions
 
@@ -57,6 +71,8 @@ On a laptop, the signing key is derived from your identity, and a signed checkpo
 | `blocked_request` | the host is allowed, but the method or path matched none of the secret's `requests` rules; `403` |
 | `blocked_insecure` | a placeholder was sent over plain HTTP; `403` |
 | `blocked_egress` | a connection to a host that is neither a secret's host nor in `egress`; `403` |
+| `allowed_egress` | audit mode only: a connection the proxy let through (`CONNECT`, or a plain-HTTP request) |
+| `audit_would_block` | audit mode only: a request the policy would have blocked was let through; see `would` and `reason` |
 | `approval_granted` | a person (or the `RABBITLOCK_APPROVER` override) approved a use |
 | `denied_approval` | a required approval was denied, timed out or unavailable, or there is no approver (CI); `403` |
 | `scrubbed_response` | a response from an allowed host contained a real value, which was replaced with its placeholder |

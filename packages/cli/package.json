@@ -1,6 +1,6 @@
 {
   "name": "@rabbitlock/cli",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Secrets your AI agents can use but can't steal: placeholders, per-request policy, an isolated CI runner mode and signed receipts.",
   "type": "module",
   "bin": {
@@ -9,6 +9,7 @@
   "files": [
     "bin",
     "src",
+    "templates",
     "vendor",
     "README.md",
     "LICENSE",
@@ -27,7 +28,8 @@
     "yaml": "^2.9.1"
   },
   "devDependencies": {
-    "@rabbitlock/crypto-wasm": "*"
+    "@rabbitlock/crypto-wasm": "*",
+    "ws": "^8.23.4"
   },
   "keywords": [
     "ai-agents",

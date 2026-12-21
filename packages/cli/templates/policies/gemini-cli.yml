@@ -1,0 +1,37 @@
+# RabbitLock policy for Gemini CLI in GitHub Actions. Commit it as .github/rabbitlock.yml.
+# The agent holds placeholders; RabbitLock swaps in a real value only on the hosts, methods and
+# paths below, and blocks every other host. ${GITHUB_REPOSITORY} is replaced with owner/repo.
+# To tighten it to what your workflow really does: run once with `audit: "true"`, then
+# `rabbitlock ci policy --from-receipts receipts.jsonl --policy .github/rabbitlock.yml`.
+version: 2
+
+# Hosts the agent may reach without a secret. Gemini CLI sends usage statistics unless they are
+# off: commit .gemini/settings.json with { "privacy": { "usageStatisticsEnabled": false } }.
+# Left on, those requests are blocked and listed in the job summary; the agent keeps working.
+egress: []
+
+secrets:
+  # Gemini API key. If your version sends it in the URL (?key=...) instead of the
+  # x-goog-api-key header, add: inject: [header, url]
+  GEMINI_API_KEY:
+    hosts: [generativelanguage.googleapis.com]
+
+  # The workflow token: read this repository, comment on its issues and PRs, git fetch.
+  GITHUB_TOKEN:
+    hosts: [api.github.com, github.com]
+    requests:
+      - methods: [GET]
+        path_prefix: /repos/${GITHUB_REPOSITORY}           # code, issues, PRs and diffs of this repository
+      - methods: [POST]
+        path_prefix: /repos/${GITHUB_REPOSITORY}/issues    # comment on issues and PRs (also lets it open issues)
+      - methods: [GET]
+        path_prefix: /${GITHUB_REPOSITORY}.git             # git fetch and clone over HTTPS...
+      - methods: [POST]
+        path: /${GITHUB_REPOSITORY}.git/git-upload-pack    # ...but not push
+      # PR reviews and review comments (this also lets it open PRs):
+      # - methods: [POST]
+      #   path_prefix: /repos/${GITHUB_REPOSITORY}/pulls
+      # GraphQL, used by many gh commands. RabbitLock cannot tell a query from a mutation, so this
+      # allows every mutation the token permits:
+      # - methods: [POST]
+      #   path: /graphql

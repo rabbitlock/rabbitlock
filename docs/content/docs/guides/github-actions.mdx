@@ -8,8 +8,28 @@ The agent guard Action runs your agent with [`rabbitlock ci run`](/reference/cli
 ## Requirements
 
 - A Linux runner. GitHub-hosted `ubuntu-*` runners work as they are.
-- On self-hosted runners: root or passwordless sudo, `iptables`, `ip6tables`, `useradd` and `setfacl` (package `acl`; the Action installs it with `apt-get` if it's missing), and Node.js 20 or newer.
+- On self-hosted runners: root or passwordless sudo, `iptables`, `ip6tables` (unless IPv6 is disabled), `useradd` or BusyBox `adduser`, `setfacl` (package `acl`; the Action installs it with `apt-get` if it's missing), Node.js 20 or newer, and in a container the `NET_ADMIN` capability. See [Self-hosted runners](/guides/self-hosted-runners).
 - An agent you start with a shell command, installed somewhere on `PATH` that other users can read and run, for example with `npm install -g`.
+
+## Start from a template
+
+`rabbitlock ci init` writes a starting policy and an example workflow for a coding agent:
+
+```bash
+npx @rabbitlock/cli ci init --agent claude-code     # or codex, gemini-cli, opencode, aider
+```
+
+It writes `.github/rabbitlock.yml` and `.github/workflows/rabbitlock-<agent>.yml`, and refuses to overwrite either unless you pass `--force`.
+
+| `--agent` | LLM secret and host | Telemetry and other hosts |
+| --- | --- | --- |
+| `claude-code` | `ANTHROPIC_API_KEY` on `api.anthropic.com` (or `CLAUDE_CODE_OAUTH_TOKEN`, commented) | The workflow sets `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` |
+| `codex` | `CODEX_API_KEY` on `api.openai.com` | The workflow runs `codex exec --dangerously-bypass-approvals-and-sandbox`: RabbitLock isolates the agent instead, and Codex's sandbox would block its network |
+| `gemini-cli` | `GEMINI_API_KEY` on `generativelanguage.googleapis.com` | Turn off usage statistics in `.gemini/settings.json` (`"privacy": { "usageStatisticsEnabled": false }`); otherwise they're blocked and listed in the summary |
+| `opencode` | `ANTHROPIC_API_KEY` on `api.anthropic.com`; OpenAI, Gemini and OpenRouter keys commented | The workflow sets `OPENCODE_DISABLE_MODELS_FETCH=1` so it doesn't fetch models.dev |
+| `aider` | `ANTHROPIC_API_KEY` on `api.anthropic.com`; OpenAI, Gemini and OpenRouter keys commented | The workflow runs aider with `--no-check-update --analytics-disable`; a later step, outside the guard, posts its `review.md` |
+
+Every template also has `GITHUB_TOKEN` rules to read the repository (`GET` under `/repos/${GITHUB_REPOSITORY}`), comment on its issues and PRs (`POST` under `/repos/${GITHUB_REPOSITORY}/issues`) and `git fetch`, with PR reviews and GraphQL as commented options, and `egress: []`. The example workflows skip pull requests from forks, which get no secrets, and can also be started by hand with a PR number. Then [fit the policy to what your workflow does](#fit-the-policy-to-your-workflow).
 
 ## A complete workflow
 
@@ -71,7 +91,11 @@ secrets:
 | `policy` | `.github/rabbitlock.yml` | The policy file. |
 | `env` | `""` | Names of extra non-secret variables to pass to the agent, separated by commas or newlines. |
 | `isolation` | `user` | `user` runs the agent as `rabbitlock-agent` behind the firewall. `none` runs it as the runner user without a firewall; for testing only. |
-| `upload-receipts` | `true` | Upload the signed receipts as a workflow artifact. |
+| `audit` | `"false"` | `"true"` runs in [audit mode](#fit-the-policy-to-your-workflow): nothing the policy would block is blocked; it's recorded instead. |
+| `upload-receipts` | `true` | Upload the signed receipts, with their public key and checkpoint, as a workflow artifact. |
+| `cloud` | `false` | `true`: enforce the org policy, allow passkey approvals and minted tokens, and upload the receipts to RabbitLock. Needs `permissions: id-token: write` and the RabbitLock GitHub App. See [Organizations](/guides/organizations). |
+| `github-token-permissions` | `""` | With `cloud: true`: mint a short-lived `GITHUB_TOKEN` for this job with these permissions, for example `contents:read,pull_requests:write`, instead of using the step's. |
+| `github-token` | `${{ github.token }}` | The token the guard, not the agent, uses to post and read [approval comments](/guides/approvals#pr-or-issue-comment). Needs `pull-requests: write` or `issues: write`. |
 
 | Output | Meaning |
 | --- | --- |
@@ -87,7 +111,9 @@ The [policy file](/reference/policy) lists every secret the agent may use. For e
 - **`hosts`**: where it may be sent. Required.
 - **`requests`**: which methods and paths on those hosts. Optional; without it, any request to an allowed host gets the secret.
 - **`inject`**: where in the request the placeholder is swapped for the real value. Default `[header]`.
-- **`approval`**: leave it at `never` in CI. There's no approver in CI yet, so `once` and `every` are always denied.
+- **`approval`**: `once` or `every` holds the request until someone approves it from a comment on the PR or issue, or on the passkey page. See [Approvals in CI](/guides/approvals#in-ci).
+
+The top-level **`approvals`** block picks the channel, the timeout, and whether requests the `requests` rules block may be approved too (`out_of_policy: ask`). Without it, runs started by a PR or issue ask there, and other runs deny.
 
 The top-level **`egress`** list names hosts the agent may reach *without* a secret, such as a package registry. The secrets' own hosts are always reachable. In `ci run`, leaving `egress` out means the same as `egress: []`: every other host is blocked.
 
@@ -113,11 +139,44 @@ Rules match the method and the path, without the query string. A `path_prefix` m
 
 `methods: [GET]` with no path lets the agent read anything the token can read, in any repository it can see. Add a `path_prefix` to narrow it.
 
-Start narrow. When the agent is blocked, the job summary lists the method, host and path, and you can add a rule for what it legitimately needed.
+Start narrow. When the agent is blocked, the job summary lists the method, host and path, and you can add a rule for what it legitimately needed. Or let RabbitLock write the rules: [fit the policy to your workflow](#fit-the-policy-to-your-workflow).
 
 ### Other secrets
 
 Most APIs take a key in a header (`Authorization`, `x-api-key`), which is the default. If an API takes the key in the URL, for example `?key=…`, add `inject: [url]`. If it takes it in a JSON, form or text body, add `inject: [body]`. Only allow these for hosts that won't store or echo the request: a placeholder swapped into a body that the host publishes is a published secret.
+
+## Fit the policy to your workflow
+
+Audit mode records what the agent does instead of blocking it. RabbitLock then writes the tightest policy that allows exactly that.
+
+1. Run the workflow once with `audit: "true"`, on input you trust (for example `workflow_dispatch` on your own PR):
+
+   ```yaml
+   - uses: rabbitlock/rabbitlock/agent-guard@v0
+     env:
+       GITHUB_TOKEN: ${{ github.token }}
+       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+     with:
+       audit: "true"
+       command: claude -p "…"
+   ```
+
+   The agent runs with the same isolation and placeholders. Each secret is swapped in on its `hosts` for any method and path, and the agent may reach any host. A real value still goes only to its secret's `hosts`, and only where its `inject` allows. The job summary says the run was in audit mode and lists every request the policy would have blocked, with the reason.
+
+2. Download the receipts artifact and generate the policy:
+
+   ```bash
+   export GITHUB_REPOSITORY=owner/repo     # so paths in this repository become ${GITHUB_REPOSITORY}
+   npx @rabbitlock/cli ci policy --from-receipts receipts.jsonl --policy .github/rabbitlock.yml --out .github/rabbitlock.yml
+   ```
+
+   Per secret, it writes the hosts used and one rule per path with the exact methods used. Ids in paths (numbers, commit SHAs, UUIDs) become a `path_prefix` at their parent, so `POST /repos/owner/repo/issues/12/comments` becomes `path_prefix: /repos/${GITHUB_REPOSITORY}/issues` and the next PR number matches too. Hosts reached without a secret go in `egress`.
+
+3. Review the policy, remove `audit`, and run the workflow again. What the agent did in the recorded run passes; anything else is blocked.
+
+<Callout type="warn" title="Audit mode doesn't stop misuse">
+In audit mode a prompt-injected agent could use the secrets for any request on their hosts, such as deleting a branch with `GITHUB_TOKEN`, and reach any host with non-secret data. Don't run it on pull requests from people you don't trust. Real values still never leave for other hosts.
+</Callout>
 
 ## The agent's environment
 
@@ -157,14 +216,23 @@ Before starting, `ci run` scans the workspace (skipping `node_modules` and `.git
 - the agent's exit code
 - secret uses allowed, and blocked (wrong host, method or path)
 - connections blocked because the host isn't allowed
-- approvals denied
+- approvals denied, and a table of every approval decision with its approver and link
+- with `cloud: true`: which policy applied, the minted token's permissions and expiry, and a link to the uploaded run
 - real values removed from responses
-- the receipt check (`N signed, chain verified`) and the receipt signing public key
+- the receipt check (`N signed, chain verified`), the receipt signing public key and the checkpoint (head hash and count)
 - a table of up to 50 blocked requests, with the decision, the secret and the request
+- in audit mode, a table of the requests the policy would have blocked, with the reason
+- the command that verifies the downloaded artifact
 
-**Receipts artifact.** With `upload-receipts: true`, the log is uploaded as `rabbitlock-receipts-<job>-<attempt>-<id>`. It's JSON Lines, one signed receipt per decision. Fields: [Receipt format](/reference/receipt-format).
+**Receipts artifact.** With `upload-receipts: true`, the log is uploaded as `rabbitlock-receipts-<job>-<attempt>-<id>`, with `receipts.jsonl.pub` (the public key) and `receipts.jsonl.checkpoint.json`. The log is JSON Lines, one signed receipt per decision. Fields: [Receipt format](/reference/receipt-format).
 
-The chain is verified on the runner, before the summary is written, with a signing key created for that run. Verifying a downloaded artifact offline isn't supported yet.
+The chain is verified on the runner, before the summary is written, with a signing key created for that run. To verify a downloaded artifact, run the command from the job summary:
+
+```bash
+rabbitlock receipts verify --key <key from the summary> --checkpoint <head from the summary> --count <N> receipts.jsonl
+```
+
+It fails if any line was edited, removed, added or reordered.
 
 ## Common errors
 
@@ -177,20 +245,24 @@ The chain is verified on the runner, before the summary is written, with a signi
 | `The policy uses ${GITHUB_REPOSITORY}, but GITHUB_REPOSITORY is not set to owner/repo.` | Run inside GitHub Actions, or set `GITHUB_REPOSITORY` when testing. |
 | `ci run isolation needs a Linux runner` | Use an Ubuntu runner. macOS and Windows runners aren't supported. |
 | `ci run needs root or passwordless sudo` | Self-hosted runner: give the runner user passwordless sudo, or run as root. |
-| ``ci run needs `setfacl` `` (or `iptables`, `ip6tables`, `useradd`) | Install the missing package (`acl`, `iptables`). |
+| `ci run needs setfacl (package acl)` (or `iptables`, `ip6tables`, `useradd or adduser`) | Install the missing package (`acl`, `iptables`; on Alpine also `ip6tables`). |
+| `iptables can't change the firewall here … NET_ADMIN` | The runner is a container without `NET_ADMIN`. See [Self-hosted runners](/guides/self-hosted-runners#containers-and-kubernetes). |
 | `rabbitlock-agent is in privileged group(s) …` or `has sudo rights` | A user with that name already exists with privileges. Remove it, or pass another name with `rabbitlock ci run --user`. |
 | The agent's tool fails with a proxy `CONNECT` error or `403` | The host isn't allowed. The summary lists it as `blocked_egress`. Add it to `egress`, or to a secret's `hosts`. |
 | `403` with `RabbitLock: NAME is not allowed for this method or path` | Add a `requests` rule, if the agent should be allowed to do it. |
-| `403` with `RabbitLock: use of NAME was not approved` | The secret has `approval: once` or `every`. CI has no approver yet; use `never`. |
+| `403` with `RabbitLock: use of NAME was not approved` | An approver denied it, nobody answered in time, or nobody could be asked (a run not started by a PR or issue, without `approvals.channel: rabbitlock`). The summary's approvals table and the `denied_approval` receipt say which. |
+| `denied_approval` with reason `comment_failed` | The guard couldn't comment on the PR or issue. Add `pull-requests: write` (PRs) or `issues: write` (issues) to the workflow's `permissions:`. |
+| `RabbitLock cloud features need the workflow's OIDC token` | With `cloud: true`, add `id-token: write` to the workflow's `permissions:`. |
+| `The repository policy is wider than the org policy` | Narrow the listed fields, or change the org policy. See [Tightening rules](/guides/organizations#tightening-rules). |
 | `tls: failed to verify certificate` or `self-signed certificate in certificate chain` | The tool ignores the CA variables RabbitLock sets. Point it at `$SSL_CERT_FILE`. |
-| A request hangs or fails on an allowed host | The client may need HTTP/2 or WebSockets, which aren't intercepted. See [Limits](/reference/limits). |
+| A request hangs or fails on an allowed host | The client may need WebSockets over HTTP/2, WebSocket compression or another protocol RabbitLock doesn't broker. See [Limits](/reference/limits). |
 
 ## Without the Action
 
 On any Linux runner with Node.js 20+, the CLI does the same:
 
 ```bash
-rabbitlock ci run [--policy PATH] [--receipts PATH] [--env NAME]... -- CMD [ARGS...]
+rabbitlock ci run [--policy PATH] [--receipts PATH] [--env NAME]... [--audit] -- CMD [ARGS...]
 ```
 
 Without `--policy`, it uses `.github/rabbitlock.yml` in the current directory, or else the nearest `rabbitlock.agent.yaml`. It writes the summary to `$GITHUB_STEP_SUMMARY` when that's set, and to standard error. All flags: [CLI reference](/reference/cli#ci-run).

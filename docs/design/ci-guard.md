@@ -30,7 +30,7 @@ An AI agent on a CI runner can use the secrets the policy allows, for the reques
 | Send the secret to another host through the proxy | Placeholder only; the proxy injects only for the secret's hosts and rejects non-policy hosts (`blocked_egress`) |
 | Use the secret for an unintended request on an allowed host | `requests` method and path rules (`blocked_request`) |
 | Post the placeholder in a body or URL to an allowed host so the proxy publishes the value | `inject` defaults to `[header]`; bodies and URLs are substituted only when a secret opts in |
-| Make an allowed API echo the value back | Response scrubbing (`scrubbed_response`); the proxy asks for `accept-encoding: identity` |
+| Make an allowed API echo the value back | Response scrubbing (`scrubbed_response`), over HTTP/1.1 and HTTP/2 and in WebSocket messages; the proxy asks for `accept-encoding: identity` and strips the WebSocket compression offer |
 | Write `GITHUB_ENV` / `GITHUB_PATH` to affect later steps, or read runner tokens | Never passed (`isForbiddenEnv`), and their directory (`RUNNER_TEMP`) is denied |
 | Edit receipts to hide attempts | Receipts are outside the agent's reach, hash-chained and signed with a per-run key |
 
@@ -43,7 +43,7 @@ An AI agent on a CI runner can use the secrets the policy allows, for the reques
 5. **Private state:** `mkdtemp` under `RUNNER_TEMP` (else the OS temp directory), mode `0700`. `RABBITLOCK_HOME` points inside it. Receipts default to it.
 6. **Shared state:** a world-readable `mkdtemp` in the OS temp directory with the CA certificate, the CA bundle and a copy of `GITHUB_EVENT_PATH`.
 7. **Keys:** a random 32-byte seed per run. It derives the CA (as on a laptop) and the receipt signing key (`rabbitlock receipt signing v1`). The public signing key is printed in the summary.
-8. **Proxy:** `startProxy` with `egress: policy.egress ?? []` and an approval gate whose approver always denies with `no_approver_in_ci`.
+8. **Proxy:** `startProxy` with `egress: policy.egress ?? []`, the CI approval gate (`src/ci-approvals.mjs`: a PR/issue comment or the passkey page, else deny with `no_approver_in_ci`), and `approveOutOfPolicy` when `approvals.out_of_policy: ask` and a channel exists. See `ci-approvals.md`. With `--cloud`, the org policy check, a minted `GITHUB_TOKEN` and the receipt upload happen around this sequence (`src/ci-cloud.mjs`).
 9. **Agent user:** `useradd --create-home --shell /bin/bash rabbitlock-agent` if missing (or `--user NAME`), then the privilege checks.
 10. **Filesystem:** `setfacl` `--x` on every ancestor of the workspace; recursive `rwX` (and default ACLs for both the agent and the runner user) on the workspace; `---` on the private directory, `RUNNER_TEMP` and the receipts directory.
 11. **Firewall:** a chain `RL<session prefix>` per run. IPv4: accept `-o lo -d 127.0.0.1 -p tcp --dport <port>`, reject the rest. IPv6: reject all. Jumped to from `OUTPUT` position 1 with `-m owner --uid-owner <uid>`.
@@ -76,16 +76,16 @@ The secrets are set by the workflow as the guard step's `env:`; composite action
 - **Unprivileged user plus iptables, not containers or namespaces.** GitHub-hosted runners give passwordless sudo but no guarantee of user namespaces or a container runtime the agent can't control. A separate uid and an owner-match firewall need nothing beyond standard Ubuntu packages, and the agent keeps the runner's toolchain on `PATH`.
 - **Refuse, don't repair, persisted credentials.** Rewriting `.git/config` would hide a misconfiguration and race with other steps. The error tells the user the one-line fix.
 - **Allowlisted environment.** Blocklists miss new runner variables; an allowlist fails closed.
-- **No approver in CI yet.** Deny is the only safe default without an authenticated human channel. Planned: approval from a PR comment or a passkey page, bound to the exact request.
+- **Approvals through authenticated human channels only.** A PR or issue comment from a user with write access (checked through the API with the job's token, which the agent never sees), or a passkey on rabbitlock.com. Without one, deny. See `ci-approvals.md`.
 - **Per-run signing key.** There is no durable identity on an ephemeral runner. The key is printed in the summary, which GitHub stores outside the agent's reach. Offline verification of the artifact needs a verify-by-public-key command, which doesn't exist yet.
 - **`--isolation none`.** Kept for tests and debugging on machines without root. The summary and standard error warn that the agent can bypass the proxy.
 
 ## Known limits
 
 - Linux only; needs root or passwordless sudo, `iptables`, `ip6tables`, `setfacl`, `useradd`.
-- HTTP/1.1 only for intercepted hosts (ALPN offers `http/1.1`); WebSocket upgrades are not brokered.
+- Intercepted hosts speak HTTP/1.1 or HTTP/2 (ALPN offers `h2` and `http/1.1` on both sides). WebSockets are brokered over HTTP/1.1 Upgrade only (no RFC 8441), uncompressed; messages over 1 MiB are forwarded without substitution and frames over 16 MiB close the connection. Request trailers are dropped; response trailers pass only HTTP/2 to HTTP/2.
 - Scrubbing needs an uncompressed response; values shorter than 6 characters are not scrubbed.
 - World-readable files outside the workspace are readable by the agent user. Non-ephemeral self-hosted runners may hold files from earlier jobs.
 - The workspace scan is bounded (see step 4).
-- Approvals in CI always deny.
+- Approvals in CI need a PR or issue event (comment channel) or `--cloud` (passkey channel); otherwise they deny.
 - Receipts are verified only on the runner.

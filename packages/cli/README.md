@@ -41,7 +41,7 @@ Or call the CLI directly on a Linux runner:
 rabbitlock ci run [--policy PATH] [--receipts PATH] [--env NAME]... -- CMD [ARGS...]
 ```
 
-`ci run` reads the secrets from its own environment and runs the agent as the unprivileged user `rabbitlock-agent`, with no sudo. iptables limits that user's network to the proxy. The agent's environment is an allowlist that holds placeholders, `GH_TOKEN` and a git credential helper. Hosts not in the policy are blocked. Real values echoed in responses are replaced with placeholders. Receipts are summarized in `GITHUB_STEP_SUMMARY`. `ci run` needs Linux, root or passwordless sudo, `iptables`, `ip6tables` and `setfacl`. It refuses checkouts that persisted credentials.
+`ci run` reads the secrets from its own environment and runs the agent as the unprivileged user `rabbitlock-agent`, with no sudo. iptables limits that user's network to the proxy. The agent's environment is an allowlist that holds placeholders, `GH_TOKEN` and a git credential helper. Hosts not in the policy are blocked. Real values echoed in responses are replaced with placeholders. Receipts are summarized in `GITHUB_STEP_SUMMARY`. `ci run` needs Linux, root or passwordless sudo, `iptables` (`ip6tables` unless IPv6 is off) and `setfacl`, and `NET_ADMIN` in a container. It refuses checkouts that persisted credentials. `ci run --audit` records what the agent does instead of blocking it, `ci policy --from-receipts` turns that into the tightest policy, `ci init --agent <name>` writes a starting policy and workflow for Claude Code, Codex, Gemini CLI, OpenCode or Aider, and `receipts verify --key --checkpoint` checks a downloaded receipts artifact offline.
 
 Guide: https://rabbitlock.com/docs/guides/github-actions
 
