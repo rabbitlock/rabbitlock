@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { resolvedPath } from "./paths.mjs";
 
 /**
  * OS sandbox for the agent process. The broker stays outside it.
@@ -19,28 +20,20 @@ import { spawnSync } from "node:child_process";
 
 export const SANDBOX_MODES = new Set(["auto", "on", "off"]);
 
-function real(p) {
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return path.resolve(p);
-  }
-}
-
 function sbplString(p) {
   return `"${p.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
 export function protectedPaths({ home, policyPath, secretsFile, receiptsPath }) {
-  const realHome = real(home);
+  const realHome = resolvedPath(home);
   return {
     home: realHome,
     noRead: [path.join(realHome, "identity"), path.join(realHome, "ca", "rabbitlock-ca.key")],
-    noWrite: [real(policyPath), real(secretsFile), real(path.dirname(receiptsPath))],
+    noWrite: [resolvedPath(policyPath), resolvedPath(secretsFile), resolvedPath(path.dirname(receiptsPath))],
   };
 }
 
-export function seatbeltProfile(paths, { hideProcesses }) {
+export function seatbeltProfile(paths, { hideProcesses, isolateTerminal = false }) {
   const lines = [
     "(version 1)",
     "(allow default)",
@@ -48,17 +41,21 @@ export function seatbeltProfile(paths, { hideProcesses }) {
     `(deny file-write* (subpath ${sbplString(paths.home)}))`,
     `(deny file-write* ${paths.noWrite.map((p) => `(subpath ${sbplString(p)})`).join(" ")})`,
   ];
-  if (hideProcesses) {
+  if (hideProcesses || isolateTerminal) {
     lines.push("(deny process-info* (target others))");
+  }
+  if (isolateTerminal) {
+    lines.push('(deny file-read* file-write* (regex #"^/dev/tty") (subpath "/dev/pts"))');
   }
   return lines.join("\n");
 }
 
-export function bwrapArgs(paths, { hideProcesses }) {
+export function bwrapArgs(paths, { hideProcesses, isolateTerminal = false }) {
   const args = ["--dev-bind", "/", "/", "--die-with-parent"];
-  if (hideProcesses) {
+  if (hideProcesses || isolateTerminal) {
     args.push("--unshare-pid", "--proc", "/proc");
   }
+  if (isolateTerminal) args.push("--dev", "/dev", "--new-session");
   // Read-only view of RABBITLOCK_HOME, then mask the private files with empty ones.
   args.push("--ro-bind", paths.home, paths.home);
   for (const file of paths.noRead) {
@@ -79,11 +76,11 @@ function which(bin) {
  * A preflight run catches environments where the sandbox exists but cannot be applied
  * (for example when RabbitLock itself already runs inside a sandbox).
  */
-export function planSandbox(command, args, paths, { hideProcesses, platform = process.platform } = {}) {
+export function planSandbox(command, args, paths, { hideProcesses, isolateTerminal = false, platform = process.platform } = {}) {
   if (platform === "darwin") {
     const tool = which("sandbox-exec");
     if (!tool) return { ok: false, reason: "sandbox-exec not found" };
-    const profile = seatbeltProfile(paths, { hideProcesses });
+    const profile = seatbeltProfile(paths, { hideProcesses, isolateTerminal });
     const preflight = spawnSync(tool, ["-p", profile, "/usr/bin/true"], { encoding: "utf8" });
     if (preflight.status !== 0) {
       return { ok: false, reason: `sandbox-exec cannot apply a profile here (${preflight.stderr.trim() || `exit ${preflight.status}`})` };
@@ -94,7 +91,7 @@ export function planSandbox(command, args, paths, { hideProcesses, platform = pr
   if (platform === "linux") {
     const tool = which("bwrap");
     if (!tool) return { ok: false, reason: "bubblewrap (bwrap) not installed" };
-    const wrap = bwrapArgs(paths, { hideProcesses });
+    const wrap = bwrapArgs(paths, { hideProcesses, isolateTerminal });
     const preflight = spawnSync(tool, [...wrap, "--", "true"], { encoding: "utf8" });
     if (preflight.status !== 0) {
       return { ok: false, reason: `bwrap cannot create a sandbox here (${preflight.stderr.trim() || `exit ${preflight.status}`})` };

@@ -3,13 +3,100 @@ import fs from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
 
-import { rabbitlockHome } from "./paths.mjs";
+import { rabbitlockHome, writePrivateFile } from "./paths.mjs";
 
 export const POLICY_FILENAME = "rabbitlock.agent.yaml";
 export const SECRET_NAME_PATTERN = /^[A-Z][A-Z0-9_]*$/;
 export const PROJECT_PATTERN = /^[a-z0-9][a-z0-9-]{3,63}$/;
 const APPROVAL_MODES = new Set(["never", "once", "every"]);
 const HOST_PATTERN = /^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/;
+const TARGETS = ["claude-code", "codex", "claude-managed-agents"];
+const METHOD_PATTERN = /^[A-Z][A-Z0-9-]*$/;
+const PATH_PATTERN = /^\/(?:[A-Za-z0-9_~.-]+\/)*[A-Za-z0-9_~.-]*$/;
+
+function isMap(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function requireMap(value, fields, label, errors) {
+  if (!isMap(value)) {
+    errors.push(`${label} must be a map`);
+    return false;
+  }
+  for (const field of Object.keys(value)) {
+    if (!fields.includes(field)) errors.push(`${label} has unknown field ${field}`);
+  }
+  return true;
+}
+
+export function isPolicyPath(value) {
+  return typeof value === "string" && PATH_PATTERN.test(value) &&
+    value.trim() === value && !value.split("/").some((segment) => segment === "." || segment === "..");
+}
+
+function parseRequests(requests, label, errors) {
+  if (!Array.isArray(requests)) {
+    errors.push(`${label} must be a list`);
+    return [];
+  }
+  return requests.filter((entry, i) => {
+    const key = `${label}[${i}]`;
+    if (!requireMap(entry, ["methods", "path", "path_prefix"], key, errors)) return false;
+    const { methods, path: exact, path_prefix: prefix } = entry;
+    if (methods === undefined && exact === undefined && prefix === undefined) {
+      errors.push(`${key} must specify methods, path, or path_prefix`);
+    }
+    if (methods !== undefined && (!Array.isArray(methods) || methods.length === 0 ||
+      methods.some((method) => typeof method !== "string" || !METHOD_PATTERN.test(method) || method.trim() !== method))) {
+      errors.push(`${key}.methods must be a non-empty list of uppercase HTTP methods`);
+    }
+    if (exact !== undefined && prefix !== undefined) errors.push(`${key} must use only one of path and path_prefix`);
+    for (const [field, value] of [["path", exact], ["path_prefix", prefix]]) {
+      if (value !== undefined && !isPolicyPath(value)) errors.push(`${key}.${field} must be an absolute, unencoded path without dot or empty segments`);
+    }
+    return true;
+  });
+}
+
+function parseRule(rule, label, errors, { version, override = false }) {
+  const fields = ["hosts", "approval"];
+  if (version === 2) fields.push("requests", override ? "enabled" : "targets");
+  if (!requireMap(rule, fields, label, errors)) return {};
+  const parsed = {};
+  if (!override || rule.hosts !== undefined) {
+    if (!Array.isArray(rule.hosts) || rule.hosts.length === 0) {
+      errors.push(`${label}.hosts must be a non-empty list`);
+    } else {
+      const hosts = rule.hosts.map((host) => typeof host === "string" ? host.trim().toLowerCase() : "");
+      if (hosts.some((host) => !HOST_PATTERN.test(host))) {
+        errors.push(`${label}.hosts has invalid entries (expected bare host names)`);
+      }
+      parsed.hosts = hosts;
+    }
+  }
+  if (!override || rule.approval !== undefined) {
+    parsed.approval = rule.approval === undefined ? "never" : rule.approval;
+    if (!APPROVAL_MODES.has(parsed.approval)) errors.push(`${label}.approval must be one of never|once|every`);
+  }
+  if (version === 2 && rule.requests !== undefined) {
+    parsed.requests = parseRequests(rule.requests, `${label}.requests`, errors);
+    if (!override && Array.isArray(rule.requests) && rule.requests.length === 0) {
+      errors.push(`${label}.requests must be a non-empty list when specified`);
+    }
+  }
+  if (override && rule.enabled !== undefined) {
+    if (typeof rule.enabled !== "boolean") errors.push(`${label}.enabled must be a boolean`);
+    parsed.enabled = rule.enabled;
+  }
+  if (!override && version === 2 && rule.targets !== undefined &&
+    requireMap(rule.targets, TARGETS, `${label}.targets`, errors)) {
+    parsed.targets = Object.fromEntries(Object.entries(rule.targets).map(([target, value]) => [
+      target,
+      parseRule(value, `${label}.targets.${target}`, errors, { version, override: true }),
+    ]));
+  }
+  return parsed;
+}
 
 export function findPolicy(explicitPath, cwd = process.cwd()) {
   if (explicitPath) {
@@ -34,23 +121,38 @@ export function findPolicy(explicitPath, cwd = process.cwd()) {
  * a typo in a host list must never silently widen or drop protection.
  */
 export function parsePolicy(text, policyPath) {
-  const raw = YAML.parse(text) ?? {};
+  const doc = YAML.parseDocument(text);
+  const diagnostics = [...doc.errors, ...doc.warnings];
+  if (diagnostics.length) throw new Error(`Invalid policy ${policyPath}: ${diagnostics[0].message}`);
+  const parsed = doc.contents === null ? {} : doc.toJS();
   const baseDir = path.dirname(policyPath);
   const errors = [];
+  const raw = requireMap(parsed, ["version", "project", "recipients", "secrets_file", "receipts", "secrets"], "policy", errors)
+    ? parsed
+    : {};
+  const version = raw.version === undefined ? 1 : raw.version;
+  if (version !== 1 && version !== 2) errors.push("version must be 1 or 2");
+  for (const field of ["secrets_file", "receipts"]) {
+    if (raw[field] !== undefined && (typeof raw[field] !== "string" || !raw[field].trim() || raw[field].includes("\0"))) {
+      errors.push(`${field} must be a non-empty file path`);
+    }
+  }
 
   const project = raw.project;
-  if (project !== undefined && (typeof project !== "string" || !PROJECT_PATTERN.test(project))) {
+  if (project !== undefined && (typeof project !== "string" || project.trim() !== project || !PROJECT_PATTERN.test(project))) {
     errors.push(`project must match ${PROJECT_PATTERN}`);
   }
 
   // Recipients: a hex public key, or { name, key } for readability.
-  const rawRecipients = raw.recipients ?? [];
+  const rawRecipients = raw.recipients === undefined ? [] : raw.recipients;
   const recipientEntries = [];
   if (!Array.isArray(rawRecipients)) {
     errors.push("recipients must be a list");
   } else {
     for (const r of rawRecipients) {
-      const entry = typeof r === "string" ? { name: null, key: r } : r && typeof r === "object" ? { name: r.name ?? null, key: r.key } : null;
+      const entry = typeof r === "string"
+        ? { name: null, key: r }
+        : requireMap(r, ["name", "key"], "recipient", errors) ? { name: r.name ?? null, key: r.key } : null;
       if (!entry || typeof entry.key !== "string" || !/^[0-9a-f]+$/i.test(entry.key) || (entry.name !== null && typeof entry.name !== "string")) {
         errors.push("recipients entries must be a hex public key or { name, key }");
         continue;
@@ -60,32 +162,16 @@ export function parsePolicy(text, policyPath) {
   }
 
   const secrets = {};
-  const rawSecrets = raw.secrets ?? {};
-  if (typeof rawSecrets !== "object" || Array.isArray(rawSecrets)) {
+  const rawSecrets = raw.secrets === undefined ? {} : raw.secrets;
+  if (!isMap(rawSecrets)) {
     errors.push("secrets must be a map of NAME: { hosts, approval }");
   } else {
     for (const [name, rule] of Object.entries(rawSecrets)) {
-      if (!SECRET_NAME_PATTERN.test(name)) {
+      if (name.trim() !== name || !SECRET_NAME_PATTERN.test(name)) {
         errors.push(`secret name ${name} must match ${SECRET_NAME_PATTERN}`);
         continue;
       }
-      const hosts = rule?.hosts;
-      if (!Array.isArray(hosts) || hosts.length === 0) {
-        errors.push(`secrets.${name}.hosts must be a non-empty list`);
-        continue;
-      }
-      const normalized = hosts.map((h) => String(h).trim().toLowerCase());
-      const bad = normalized.filter((h) => !HOST_PATTERN.test(h));
-      if (bad.length > 0) {
-        errors.push(`secrets.${name}.hosts has invalid entries: ${bad.join(", ")}`);
-        continue;
-      }
-      const approval = rule.approval ?? "never";
-      if (!APPROVAL_MODES.has(approval)) {
-        errors.push(`secrets.${name}.approval must be one of never|once|every`);
-        continue;
-      }
-      secrets[name] = { hosts: normalized, approval };
+      secrets[name] = parseRule(rule, `secrets.${name}`, errors, { version });
     }
   }
 
@@ -111,6 +197,7 @@ export function parsePolicy(text, policyPath) {
 
   return {
     path: policyPath,
+    version,
     project: project ?? null,
     mode: raw.secrets_file || !project ? "team" : "individual",
     secretsFile,
@@ -126,6 +213,19 @@ export function loadPolicy(explicitPath) {
   return parsePolicy(fs.readFileSync(policyPath, "utf8"), policyPath);
 }
 
+export function migratePolicy(explicitPath) {
+  const policyPath = findPolicy(explicitPath);
+  const file = fs.realpathSync(policyPath);
+  const text = fs.readFileSync(file, "utf8");
+  if (parsePolicy(text, policyPath).version === 2) return false;
+  const doc = YAML.parseDocument(text);
+  doc.set("version", 2);
+  const migrated = doc.toString();
+  parsePolicy(migrated, policyPath);
+  writePrivateFile(file, migrated);
+  return true;
+}
+
 export function hostMatches(pattern, host) {
   const h = host.toLowerCase();
   if (pattern.startsWith("*.")) {
@@ -136,6 +236,25 @@ export function hostMatches(pattern, host) {
 
 export function secretAllowedForHost(rule, host) {
   return rule.hosts.some((pattern) => hostMatches(pattern, host));
+}
+
+export function secretAllowedForRequest(rule, method, pathname) {
+  if (!rule.requests?.length) return true;
+  return rule.requests.some(({ methods, path: exact, path_prefix: prefix }) => {
+    if (methods && !methods.includes(method)) return false;
+    if (exact === undefined && prefix === undefined) return true;
+    if (!isPolicyPath(pathname)) return false;
+    if (exact !== undefined) return exact === pathname;
+    const stem = prefix.endsWith("/") ? prefix : `${prefix}/`;
+    return pathname === prefix || pathname.startsWith(stem);
+  });
+}
+
+export function secretsForTarget(policy, target) {
+  return Object.fromEntries(Object.entries(policy.secrets).flatMap(([name, { targets, ...rule }]) => {
+    const { enabled = true, ...overrides } = targets?.[target] ?? {};
+    return enabled ? [[name, { ...rule, ...overrides }]] : [];
+  }));
 }
 
 /** Hosts whose TLS the broker terminates so placeholders can be swapped. */
@@ -152,6 +271,7 @@ export function examplePolicy(projectId = newProjectId()) {
   return `# RabbitLock policy: which hosts may receive each secret. Safe to commit; it contains no secrets.
 # Encrypted values and receipts are kept on your machine, in ~/.rabbitlock/projects/<project>.
 # To share secrets with teammates, run: rabbitlock team enable
+version: 2
 project: ${projectId}
 
 secrets: {}

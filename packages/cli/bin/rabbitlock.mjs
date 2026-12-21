@@ -3,8 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 
 import { loadLocalCA, localCACertificate } from "../src/ca.mjs";
+import { MANAGED_TARGET, syncManagedVault } from "../src/adapters/claude-managed-agents.mjs";
+import { APPROVAL_CHANNELS, DEFAULT_APPROVAL_TIMEOUT } from "../src/approval.mjs";
+import { approvalWebhookPublicKey } from "../src/approval-webhook.mjs";
+import { createSlackApprovalRelay, slackRelayPublicKey } from "../src/slack-approvals.mjs";
 import {
   MIN_PASSPHRASE_LENGTH,
   createIdentity,
@@ -22,21 +27,23 @@ import {
 } from "../src/crypto.mjs";
 import { readHidden } from "../src/prompt.mjs";
 import { rabbitlockHome } from "../src/paths.mjs";
-import { POLICY_FILENAME, SECRET_NAME_PATTERN, examplePolicy, loadPolicy } from "../src/policy.mjs";
+import { POLICY_FILENAME, SECRET_NAME_PATTERN, examplePolicy, loadPolicy, migratePolicy } from "../src/policy.mjs";
 import { AGENTS_BLOCK, ensureClaudeImport, upsertAgentsBlock } from "../src/agentsmd.mjs";
 import { parseDotenv } from "../src/dotenv.mjs";
 import { cliVersion, collectStatus, formatStatus } from "../src/status.mjs";
 import { addMember, enableTeam, fingerprint, listMembers, removeMember } from "../src/team.mjs";
 import { DEFAULT_LENGTH, entropyBits, generateSecret, handOff, parseHandoff } from "../src/generate.mjs";
-import { createReceiptWriter, readReceipts } from "../src/receipts.mjs";
+import { createReceiptWriter, readReceipts, verifyReceipts } from "../src/receipts.mjs";
+import { EXPORT_FORMATS, exportReceipts } from "../src/receipt-export.mjs";
+import { INGEST_SOURCES, parsePlatformReceipts } from "../src/receipt-ingest.mjs";
 import { runBrokered } from "../src/run.mjs";
+import { appliedNativeTargets, applyNative, checkNative, planNative, runNative } from "../src/native.mjs";
 import { SANDBOX_MODES } from "../src/sandbox.mjs";
 
 const HELP = `rabbitlock - one credential policy for every coding agent
 
-One policy says which hosts each key may reach and which uses need approval.
-The agent gets placeholders; RabbitLock swaps in real credentials only on
-outbound HTTPS requests to allowed hosts, and records a receipt of every use.
+One policy says which HTTPS requests each key may authorize. The RabbitLock
+proxy gives agents placeholders and provides per-use approvals and receipts.
 
 Usage:
   rabbitlock init [--agents-md]       Create your identity and ${POLICY_FILENAME}
@@ -51,15 +58,35 @@ Usage:
   rabbitlock rm NAME                  Remove a secret
   rabbitlock ls                       List secret names and their policy
   rabbitlock key                      Print your public key (teammates add it to share secrets)
+  rabbitlock key approval             Print your approval webhook request verification key
+  rabbitlock approvals slack serve [--port N]
+                                      Run a Slack approval relay on loopback (default port 8731)
+  rabbitlock approvals slack public-key
+                                      Print the relay's approval response verification key
   rabbitlock key protect              Encrypt your identity with a passphrase (or change it)
   rabbitlock key unprotect            Remove the passphrase
   rabbitlock team enable              Share this project's secrets: move them into the repo, encrypted
   rabbitlock team add KEY [--name N]  Give a teammate access (re-encrypts the shared file)
   rabbitlock team remove NAME|KEY     Revoke a teammate's access to future versions
   rabbitlock team ls                  List who can decrypt
+  rabbitlock policy migrate            Upgrade the policy to version 2
+  rabbitlock plan --target TARGET      Preview a native target configuration
+  rabbitlock apply --target TARGET     Write the native target configuration
+  rabbitlock check [--target TARGET]   Check native target configuration for drift
+  rabbitlock plan|apply|check --target claude-managed-agents --vault ID
+                                      Reconcile an Anthropic Managed Agents vault
+                   (apply: --rotate NAME to upload a replacement, --prune to archive retired credentials)
   rabbitlock run [--sandbox auto|on|off] [--quiet] -- CMD...
                                       Run an agent with brokered credentials
+  rabbitlock run --target claude-code -- PROMPT
+  rabbitlock run --target codex -- CMD [ARGS...]
+                                      Run with the target's native credential injector
   rabbitlock receipts [--tail N]      Show recent receipts
+  rabbitlock receipts verify          Verify receipt signatures and the log checkpoint
+  rabbitlock receipts export --format jsonl|otlp|ocsf
+                                      Export a verified receipt snapshot to stdout
+  rabbitlock receipts ingest --source codex|docker-sbx|cursor|daytona FILE
+                                      Import native audit events from FILE or stdin (-)
   rabbitlock ca                       Print the local CA certificate path
   rabbitlock ca trust | untrust       Trust the CA in the macOS login keychain (for Go tools such as gh)
 
@@ -70,6 +97,9 @@ Options:
   --sandbox auto|on|off               Isolate the agent from your keys, policy and receipts
                                       (default auto: macOS sandbox-exec, Linux bwrap,
                                       Claude Code via its own sandbox settings)
+  --approval-channel dialog|terminal|webhook
+                                      Select the brokered run approval channel (default dialog)
+  --approval-timeout SECONDS           Time to answer each approval (default 120)
 
 Example:
   rabbitlock run -- claude
@@ -138,7 +168,11 @@ async function main(argv) {
   const args = [...argv];
   const separator = args.indexOf("--");
   const passthrough = separator === -1 ? [] : args.splice(separator).slice(1);
+  const hasPolicyPath = args.includes("--policy");
   const policyPath = takeFlag(args, "--policy");
+  if (hasPolicyPath && (!policyPath || policyPath.startsWith("--") || args.includes("--policy"))) {
+    throw new Error("--policy requires a single file path");
+  }
   const command = args.shift();
 
   switch (command) {
@@ -252,7 +286,8 @@ async function main(argv) {
       const length = lengthArg === undefined ? DEFAULT_LENGTH : Number(lengthArg);
 
       const policy = loadPolicy(policyPath);
-      const { privateKey, publicKey } = keypairFromSeed(await loadSeed());
+      const seed = await loadSeed();
+      const { privateKey, publicKey } = keypairFromSeed(seed);
       const secrets = readSecretsFile(policy.secretsFile, privateKey);
 
       let value;
@@ -273,7 +308,7 @@ async function main(argv) {
       writeSecretsFile(policy.secretsFile, secrets, recipientsFor(policy, publicKey));
       const where = path.relative(process.cwd(), policy.secretsFile);
       if (generate) {
-        createReceiptWriter(policy.receipts, "cli", { [name]: value })({
+        createReceiptWriter(policy.receipts, "cli", { [name]: value }, seed)({
           decision: "generated",
           secrets: [name],
           command: `set --generate (${charset}, ${length} chars, handoff: ${handoff.mode})`,
@@ -317,6 +352,11 @@ async function main(argv) {
 
     case "key": {
       const sub = args.shift();
+      if (sub === "approval") {
+        if (args.length || separator !== -1) throw new Error("Usage: rabbitlock key approval");
+        console.log(approvalWebhookPublicKey(await loadSeed()));
+        return 0;
+      }
       if (sub === "protect" || sub === "unprotect") {
         if (process.env.RABBITLOCK_SEED_HEX) throw new Error("RABBITLOCK_SEED_HEX is set, so the identity comes from the environment and there is no file to change.");
         const before = readIdentity();
@@ -340,7 +380,7 @@ async function main(argv) {
         }
         return 0;
       }
-      if (sub !== undefined) throw new Error("Usage: rabbitlock key [protect | unprotect]");
+      if (sub !== undefined) throw new Error("Usage: rabbitlock key [approval | protect | unprotect]");
       const publicKey = loadPublicKey();
       console.log(publicKey);
       if (process.stdout.isTTY) {
@@ -394,22 +434,169 @@ async function main(argv) {
       throw new Error(usage);
     }
 
+    case "approvals": {
+      const [platform, action] = args.splice(0, 2);
+      const usage = "Usage: rabbitlock approvals slack public-key | serve [--port N]";
+      if (platform !== "slack" || separator !== -1) throw new Error(usage);
+      if (action === "public-key" && args.length === 0) {
+        console.log(slackRelayPublicKey());
+        return 0;
+      }
+      if (action !== "serve") throw new Error(usage);
+      const port = args.length === 0 ? 8731 :
+        args.length === 2 && args[0] === "--port" && /^[0-9]+$/.test(args[1]) ? Number(args[1]) : NaN;
+      if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(usage);
+      const relay = createSlackApprovalRelay({ warn: (message) => console.error(`rabbitlock: ${message}`) });
+      await new Promise((resolve, reject) => {
+        relay.server.once("error", reject);
+        relay.server.listen(port, "127.0.0.1", resolve);
+      });
+      console.log(`Slack approval relay listening on 127.0.0.1:${relay.server.address().port}.`);
+      await new Promise((resolve) => {
+        const shutdown = () => {
+          process.off("SIGINT", shutdown);
+          process.off("SIGTERM", shutdown);
+          resolve();
+        };
+        process.on("SIGINT", shutdown);
+        process.on("SIGTERM", shutdown);
+      });
+      await relay.close();
+      return 0;
+    }
+
+    case "policy": {
+      if (args.length !== 1 || args[0] !== "migrate" || separator !== -1) {
+        throw new Error("Usage: rabbitlock policy migrate [--policy PATH]");
+      }
+      console.log(migratePolicy(policyPath) ? "Migrated policy to version 2." : "Policy already uses version 2.");
+      return 0;
+    }
+
+    case "plan":
+    case "apply":
+    case "check": {
+      const hasTarget = args.includes("--target");
+      const target = takeFlag(args, "--target");
+      if (target === MANAGED_TARGET) {
+        const usage = `Usage: rabbitlock ${command} --target ${MANAGED_TARGET} --vault ID`;
+        const vault = takeFlag(args, "--vault");
+        const prune = command === "apply" && takeBool(args, "--prune");
+        const hasRotate = command === "apply" && args.includes("--rotate");
+        const rotate = hasRotate ? takeFlag(args, "--rotate") : undefined;
+        if (!vault || (hasRotate && !rotate) || args.length || separator !== -1) throw new Error(usage);
+        const result = await syncManagedVault(loadPolicy(policyPath), command, { vault, prune, rotate });
+        console.log(result.lines.length ? result.lines.join("\n") : `Vault ${vault} is current.`);
+        return command === "check" && result.drift ? 1 : 0;
+      }
+      if (args.length || separator !== -1 || (!target && (hasTarget || command !== "check"))) {
+        const option = command === "check" ? "[--target TARGET]" : "--target TARGET";
+        throw new Error(`Usage: rabbitlock ${command} ${option}`);
+      }
+      const policy = loadPolicy(policyPath);
+      if (command === "plan") {
+        console.log(planNative(policy, target));
+        return 0;
+      }
+      if (command === "apply") {
+        const { file, changed } = await applyNative(policy, target);
+        console.log(`${changed ? "Wrote" : "Already current"}: ${file}`);
+        return 0;
+      }
+      let drift = false;
+      const targets = target ? [target] : appliedNativeTargets(policy);
+      if (targets.length === 0) {
+        console.log("No native target configuration has been applied for this policy.");
+        return 1;
+      }
+      const seed = await loadSeed();
+      for (const name of targets) {
+        const { file, status } = await checkNative(policy, name, seed);
+        console.log(`${name} ${status}: ${file}`);
+        drift ||= status !== "current";
+      }
+      return drift ? 1 : 0;
+    }
+
     case "run": {
+      if (args[0] === "--target" || (separator !== -1 && args.includes("--target"))) {
+        const target = takeFlag(args, "--target");
+        if (!target || args.length || separator === -1) throw new Error("Usage: rabbitlock run --target TARGET -- PROMPT_OR_COMMAND");
+        return await runNative(loadPolicy(policyPath), target, passthrough);
+      }
       const quiet = takeBool(args, "--quiet");
       const sandbox = takeFlag(args, "--sandbox") ?? "auto";
       if (!SANDBOX_MODES.has(sandbox)) throw new Error("--sandbox must be auto, on or off");
+      const hasChannel = args.includes("--approval-channel");
+      const approvalChannel = takeFlag(args, "--approval-channel") ?? (hasChannel ? "" : "dialog");
+      if (!APPROVAL_CHANNELS.has(approvalChannel) || args.includes("--approval-channel")) {
+        throw new Error(`--approval-channel must be ${[...APPROVAL_CHANNELS].join("|")}`);
+      }
+      const hasTimeout = args.includes("--approval-timeout");
+      const approvalTimeout = Number(takeFlag(args, "--approval-timeout") ?? (hasTimeout ? NaN : DEFAULT_APPROVAL_TIMEOUT));
+      if (!Number.isInteger(approvalTimeout) || approvalTimeout < 1 || approvalTimeout > 3600 || args.includes("--approval-timeout")) {
+        throw new Error("--approval-timeout must be an integer from 1 to 3600 seconds");
+      }
+      if (approvalChannel === "terminal" && sandbox === "off") throw new Error("Terminal approvals require an OS sandbox.");
       const [cmd, ...cmdArgs] = passthrough.length > 0 ? passthrough : args;
       if (!cmd) throw new Error("Usage: rabbitlock run -- CMD [ARGS...]");
-      return await runBrokered(loadPolicy(policyPath), cmd, cmdArgs, { quiet, sandbox });
+      if (passthrough.length && args.length) throw new Error(`Unexpected run arguments: ${args.join(" ")}`);
+      return await runBrokered(loadPolicy(policyPath), cmd, cmdArgs, { quiet, sandbox, approvalChannel, approvalTimeout });
     }
 
     case "receipts": {
-      const tail = Number(takeFlag(args, "--tail") ?? 20);
       const policy = loadPolicy(policyPath);
+      if (args[0] === "export") {
+        args.shift();
+        const format = takeFlag(args, "--format");
+        if (!EXPORT_FORMATS.includes(format) || args.length || separator !== -1) {
+          throw new Error(`Usage: rabbitlock receipts export --format ${EXPORT_FORMATS.join("|")}`);
+        }
+        const data = exportReceipts(policy.receipts, format);
+        await new Promise((resolve, reject) => {
+          process.stdout.write(data, (err) => err ? reject(err) : resolve());
+        });
+        return 0;
+      }
+      if (args[0] === "ingest") {
+        args.shift();
+        const source = takeFlag(args, "--source");
+        if (!INGEST_SOURCES.includes(source) || args.length !== 1 || separator !== -1) {
+          throw new Error(`Usage: rabbitlock receipts ingest --source ${INGEST_SOURCES.join("|")} FILE`);
+        }
+        const [file] = args;
+        const events = parsePlatformReceipts(source, file === "-" ? await readStdin() : fs.readFileSync(file, "utf8"));
+        if (!events.length) {
+          console.log("No matching platform events.");
+          return 0;
+        }
+        const append = createReceiptWriter(policy.receipts, randomUUID(), {}, await loadSeed());
+        let added = 0;
+        for (const event of events) if (append(event, { deduplicate: true })) added += 1;
+        console.log(`Imported ${added} ${source} event(s). ${events.length - added} already recorded.`);
+        return 0;
+      }
+      if (args[0] === "verify") {
+        if (args.length !== 1 || separator !== -1) throw new Error("Usage: rabbitlock receipts verify");
+        const { signed, legacy } = verifyReceipts(policy.receipts);
+        if (signed === 0) {
+          console.log(legacy ? `Found ${legacy} unsigned legacy receipt(s).` : "No receipts to verify.");
+          return 1;
+        }
+        console.log(`Verified ${signed} signed receipt(s).`);
+        if (legacy) console.log(`The chain includes ${legacy} unsigned legacy receipt(s) as an anchored prefix.`);
+        return 0;
+      }
+      const hasTail = args.includes("--tail");
+      const tail = Number(takeFlag(args, "--tail") ?? (hasTail ? NaN : 20));
+      if (!Number.isSafeInteger(tail) || tail < 0 || args.length || separator !== -1) {
+        throw new Error("Usage: rabbitlock receipts [--tail N] | verify | export | ingest");
+      }
       for (const r of readReceipts(policy.receipts, tail)) {
         const secrets = r.secrets?.join(",") ?? "";
-        const where = r.host ? `${r.method} ${r.host}${r.path}` : r.command ?? "";
-        console.log(`${r.ts}  ${r.decision.padEnd(16)} ${secrets.padEnd(24)} ${where}${r.status ? ` -> ${r.status}` : ""}`);
+        const where = r.host ? [r.method, r.host + (r.path ?? "")].filter(Boolean).join(" ") : r.command ?? r.target ?? "";
+        const approval = r.approval ? ` [${[r.approval.channel, r.approval.actor, r.approval.result, r.approval.reason].filter(Boolean).join(", ")}]` : "";
+        console.log(`${r.ts}  ${r.decision.padEnd(16)} ${secrets.padEnd(24)} ${where}${r.status ? ` -> ${r.status}` : ""}${approval}`);
       }
       return 0;
     }

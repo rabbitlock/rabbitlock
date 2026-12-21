@@ -5,7 +5,7 @@ import net from "node:net";
 import tls from "node:tls";
 
 import { bodyKind, detectInText, detectSecrets, substituteBody, substituteSecrets } from "./placeholders.mjs";
-import { hostMatches, interceptHosts, secretAllowedForHost } from "./policy.mjs";
+import { hostMatches, interceptHosts, secretAllowedForHost, secretAllowedForRequest } from "./policy.mjs";
 
 const HOP_BY_HOP = new Set([
   "connection",
@@ -99,6 +99,15 @@ function pathWithoutQuery(url) {
   return idx === -1 ? url : url.slice(0, idx);
 }
 
+function hasMatchingAuthority(req, host, port) {
+  const authority = req.headers.host;
+  if (!authority || !/^[a-z0-9.-]+(?::[0-9]+)?$/i.test(authority)) return false;
+  const headers = req.rawHeaders.filter((_, i) => i % 2 === 0);
+  if (headers.filter((name) => name.toLowerCase() === "host").length !== 1) return false;
+  const target = parseHostPort(authority, 443);
+  return target.host === host && target.port === port;
+}
+
 function deny(res, status, message) {
   if (!res.headersSent) {
     res.writeHead(status, { "content-type": "text/plain; charset=utf-8", "x-rabbitlock": "denied" });
@@ -120,8 +129,10 @@ export async function startProxy({ policy, placeholders, values, contextFor, app
   const shouldIntercept = (host) => intercepted.some((pattern) => hostMatches(pattern, host));
   const routing = loadTestRouting();
   const targets = new WeakMap();
+  const approvals = new Map();
+  let closing = false;
 
-  function forward(req, res, { protocol, host, port, url, headers, secrets, body }) {
+  function forward(req, res, { protocol, host, port, url, headers, secrets, body, approvalIds }) {
     const route = routing.routes.get(host);
     const transport = protocol === "https" ? https : http;
     const upstream = transport.request(
@@ -139,13 +150,13 @@ export async function startProxy({ policy, placeholders, values, contextFor, app
         res.writeHead(upRes.statusCode ?? 502, stripHopByHop(upRes.headers));
         upRes.pipe(res);
         if (secrets.length > 0) {
-          receipt({ secrets, host, method: req.method, path: pathWithoutQuery(req.url), decision: "injected", status: upRes.statusCode });
+          receipt({ secrets, host, method: req.method, path: pathWithoutQuery(req.url), decision: "injected", status: upRes.statusCode, approvalIds });
         }
       },
     );
     upstream.on("error", (err) => {
       if (secrets.length > 0) {
-        receipt({ secrets, host, method: req.method, path: pathWithoutQuery(req.url), decision: "upstream_error", error: err.code ?? "error" });
+        receipt({ secrets, host, method: req.method, path: pathWithoutQuery(req.url), decision: "upstream_error", error: err.code ?? "error", approvalIds });
       }
       deny(res, 502, `upstream ${host} failed (${err.code ?? err.message})`);
     });
@@ -182,6 +193,7 @@ export async function startProxy({ policy, placeholders, values, contextFor, app
   async function decide(req, res, target, names, body, kind, bodyNames) {
     const { protocol, host, port } = target;
     const base = { secrets: names, host, method: req.method, path: pathWithoutQuery(req.url) };
+    let approvalIds;
 
     if (names.length > 0) {
       if (protocol !== "https") {
@@ -193,11 +205,38 @@ export async function startProxy({ policy, placeholders, values, contextFor, app
         receipt({ ...base, decision: "blocked_host", blocked: disallowed });
         return deny(res, 403, `${disallowed.join(", ")} is not allowed for host ${host}`);
       }
-      const approval = await approvalGate(names, { host, method: req.method, path: base.path });
+      if (policy.version === 2 && (!hasMatchingAuthority(req, host, port) || !req.url.startsWith("/") || req.url.startsWith("//"))) {
+        receipt({ ...base, decision: "blocked_host", blocked: names });
+        return deny(res, 403, "request authority must match the HTTPS tunnel");
+      }
+      const pathnameContainsPlaceholder = [...placeholders.values()].some((placeholder) => base.path.includes(placeholder));
+      const blocked = names.filter((name) => {
+        const rule = policy.secrets[name];
+        const pathScoped = rule.requests?.some((request) => request.path !== undefined || request.path_prefix !== undefined);
+        return (pathScoped && pathnameContainsPlaceholder) || !secretAllowedForRequest(rule, req.method, base.path);
+      });
+      if (blocked.length > 0) {
+        receipt({ ...base, decision: "blocked_request", blocked });
+        return deny(res, 403, `${blocked.join(", ")} is not allowed for this method or path`);
+      }
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      if (closing || res.destroyed) return deny(res, 503, "session closed");
+      res.once("close", abort);
+      const pending = approvalGate(names, { host, port, method: req.method, path: base.path }, { signal: controller.signal });
+      approvals.set(controller, pending);
+      let approval;
+      try {
+        approval = await pending;
+      } finally {
+        approvals.delete(controller);
+        res.off("close", abort);
+      }
+      if (res.destroyed || closing) return;
       if (!approval.ok) {
-        receipt({ ...base, decision: "denied_approval", blocked: [approval.secret] });
         return deny(res, 403, `use of ${approval.secret} was not approved`);
       }
+      approvalIds = approval.approvalIds;
     }
 
     const swapped = names.length > 0
@@ -215,7 +254,7 @@ export async function startProxy({ policy, placeholders, values, contextFor, app
       swapped.headers = { ...swapped.headers, "content-length": String(Buffer.concat(body.chunks).length) };
     }
 
-    forward(req, res, { protocol, host, port, url: swapped.url, headers: swapped.headers, secrets: names, body });
+    forward(req, res, { protocol, host, port, url: swapped.url, headers: swapped.headers, secrets: names, body, approvalIds });
   }
 
   // Requests arriving inside intercepted TLS tunnels.
@@ -274,11 +313,15 @@ export async function startProxy({ policy, placeholders, values, contextFor, app
 
   return {
     url: `http://127.0.0.1:${port}`,
-    close: () =>
-      new Promise((resolve) => {
+    close: async () => {
+      closing = true;
+      for (const controller of approvals.keys()) controller.abort();
+      await Promise.allSettled(approvals.values());
+      await new Promise((resolve) => {
         server.closeAllConnections?.();
         mitm.closeAllConnections?.();
         server.close(() => resolve());
-      }),
+      });
+    },
   };
 }
