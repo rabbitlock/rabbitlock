@@ -21,6 +21,15 @@ inputs:
   upload-receipts:
     description: Upload the signed receipts as a workflow artifact.
     default: "true"
+  cloud:
+    description: "`true`: enforce the org policy, upload receipts to RabbitLock and allow passkey approvals and minted tokens. Needs `permissions: id-token: write` and the RabbitLock GitHub App."
+    default: "false"
+  github-token-permissions:
+    description: "With `cloud: true`: mint a short-lived GITHUB_TOKEN for this job with these permissions (for example `contents:read,pull_requests:write`) instead of using the step's."
+    default: ""
+  github-token:
+    description: Token the guard (not the agent) uses to post and read approval comments on the PR or issue. Needs `pull-requests: write` or `issues: write`.
+    default: ${{ github.token }}
 
 outputs:
   exit-code:
@@ -52,6 +61,9 @@ runs:
         RL_POLICY: ${{ inputs.policy }}
         RL_ENV: ${{ inputs.env }}
         RL_ISOLATION: ${{ inputs.isolation }}
+        RL_CLOUD: ${{ inputs.cloud }}
+        RL_TOKEN_PERMISSIONS: ${{ inputs.github-token-permissions }}
+        RABBITLOCK_GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         set -uo pipefail
         dir="$(mktemp -d "$RUNNER_TEMP/rabbitlock-receipts-XXXXXX")"
@@ -59,8 +71,11 @@ runs:
         echo "artifact=rabbitlock-receipts-$GITHUB_JOB-$GITHUB_RUN_ATTEMPT-${dir##*-}" >> "$GITHUB_OUTPUT"
         env_args=()
         for name in $(printf '%s' "$RL_ENV" | tr ',\n' '  '); do env_args+=(--env "$name"); done
+        cloud_args=()
+        if [ "$RL_CLOUD" = "true" ]; then cloud_args+=(--cloud); fi
+        if [ -n "$RL_TOKEN_PERMISSIONS" ]; then cloud_args+=(--github-token-permissions "$RL_TOKEN_PERMISSIONS"); fi
         node "$GITHUB_ACTION_PATH/../packages/cli/bin/rabbitlock.mjs" ci run \
-          --policy "$RL_POLICY" --isolation "$RL_ISOLATION" --receipts "$dir/receipts.jsonl" "${env_args[@]}" \
+          --policy "$RL_POLICY" --isolation "$RL_ISOLATION" --receipts "$dir/receipts.jsonl" "${env_args[@]}" "${cloud_args[@]}" \
           -- bash -c "$RL_COMMAND"
         code=$?
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"

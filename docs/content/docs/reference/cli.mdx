@@ -19,7 +19,7 @@ Global option: `--policy PATH` uses a specific policy file. Without it, RabbitLo
 
 ```bash
 rabbitlock ci run [--policy PATH] [--receipts PATH] [--isolation user|none] [--user NAME] \
-  [--env NAME]... [--quiet] -- <command> [args...]
+  [--env NAME]... [--cloud [--github-token-permissions NAME:LEVEL,...]] [--quiet] -- <command> [args...]
 ```
 
 Runs an AI agent on a CI runner with secrets it can use but can't steal. The [GitHub Action](/guides/github-actions) wraps it. How it works: [CI isolation](/concepts/ci-isolation).
@@ -31,6 +31,8 @@ Runs an AI agent on a CI runner with secrets it can use but can't steal. The [Gi
 | `--isolation` | `user` | `user`: run the agent as an unprivileged user whose network only reaches the proxy. `none`: run it as the current user with no firewall, for testing only |
 | `--user` | `rabbitlock-agent` | The agent user. Created if it doesn't exist; refused if it has sudo rights or is in a privileged group |
 | `--env NAME` | none | Pass a non-secret variable to the agent. Repeat it, or separate names with commas. `ACTIONS_*`, `INPUT_*`, `RABBITLOCK_*`, `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_OUTPUT`, `GITHUB_STATE`, `GITHUB_STEP_SUMMARY` and `GITHUB_EVENT_PATH` are refused |
+| `--cloud` | off | Connect to RabbitLock with the job's OIDC token (needs `permissions: id-token: write`): enforce the org policy, allow `approvals.channel: rabbitlock`, and upload the receipts at the end. See [Organizations](/guides/organizations) |
+| `--github-token-permissions` | none | With `--cloud`: mint a short-lived token for this repository with these permissions, for example `contents:read,pull_requests:write`, and use it as `GITHUB_TOKEN`'s real value |
 | `--quiet` | off | Don't print the start line and summary to standard error |
 
 The `--` and a command are required.
@@ -39,7 +41,8 @@ The `--` and a command are required.
 - **Requirements** with `--isolation user`: Linux; root or passwordless sudo; `iptables`, `ip6tables`, `setfacl` and `useradd`.
 - **Refuses to start** if `.git/config` holds a persisted checkout credential, or a workspace file contains a real secret value.
 - **`egress`** unset in the policy means only the secrets' hosts are reachable.
-- **Approvals** (`approval: once` or `every`) are denied, with reason `no_approver_in_ci`.
+- **Approvals** (`approval: once` or `every`, and with `approvals.out_of_policy: ask` requests the `requests` rules block) are held until someone answers on the PR or issue, or on the passkey page. Without a PR, an issue or `approvals.channel: rabbitlock`, they're denied with reason `no_approver_in_ci`. See [Approvals in CI](/guides/approvals#in-ci).
+- **`--cloud`**: with a policy file (`--policy`, default `.github/rabbitlock.yml`), it must be within the org policy, or `ci run` stops listing the violations; without one, the org policy applies. A failed receipt upload is a warning, not a failure.
 - **Afterwards** it verifies the receipt chain and appends a summary to `$GITHUB_STEP_SUMMARY` (if set) and standard error.
 
 It exits with the agent's exit code, and forwards `SIGINT` and `SIGTERM` to the agent.

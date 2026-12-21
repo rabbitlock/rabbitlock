@@ -1,6 +1,6 @@
 ---
 title: Human approvals
-description: Require a person to approve each use, or the first use per session, of a sensitive secret. On your laptop today; in CI, planned.
+description: Require a person to approve a sensitive request. On your laptop through a dialog, the terminal or a webhook; in CI from a PR comment or a passkey page.
 ---
 
 ```yaml title="rabbitlock.agent.yaml"
@@ -13,18 +13,97 @@ secrets:
 | Mode | Behaviour |
 | --- | --- |
 | `never` (default) | Injected whenever the policy allows the request |
-| `once` | Asked the first time in a session; "Allow for session" covers the rest of the session |
+| `once` | Asked the first time in a session; "Allow for session" covers the rest of the session. In CI, an approval covers identical requests for the rest of the run |
 | `every` | Asked on every request that uses the secret |
 
-RabbitLock checks the host and the `requests` rules first. It asks only about requests the policy would otherwise allow. A denied request gets a `403` and never leaves the machine.
+RabbitLock checks the host and the `requests` rules first. It asks only about requests the policy would otherwise allow, except in CI with `out_of_policy: ask` (below). A denied request gets a `403` and never leaves the machine.
 
 Every answer is receipted as `approval_granted` or `denied_approval`, with the channel, the result, the reason and, when someone answered, who. The `injected` receipt that follows links to it with `approvalIds`. Parallel requests wait for one prompt at a time.
 
 ## In CI
 
-There is no approver in CI yet. `rabbitlock ci run` denies every use of a secret with `approval: once` or `every`, and receipts it as `denied_approval` with reason `no_approver_in_ci`. Use `approval: never` and narrow `requests` rules in CI policies.
+In `rabbitlock ci run` and the [GitHub Action](/guides/github-actions), a request that needs approval is held while a person decides. The agent's HTTP request waits; nothing reaches the host until someone approves.
 
-Approving a specific blocked request from a PR comment or a passkey page is planned. See the [roadmap](/roadmap).
+```yaml title=".github/rabbitlock.yml"
+version: 2
+approvals:
+  channel: github-comment    # github-comment | rabbitlock
+  timeout: 10m               # 90s, 10m, 1h… up to 6h; no answer is a deny
+  out_of_policy: ask         # ask | deny (default)
+secrets:
+  GITHUB_TOKEN:
+    hosts: [api.github.com]
+    requests:
+      - methods: [GET]
+      - methods: [POST]
+        path_prefix: /repos/${GITHUB_REPOSITORY}/issues
+```
+
+### What can be approved
+
+| Request | In CI |
+| --- | --- |
+| A secret with `approval: once` or `every`, on a request its rules allow | Asked |
+| With `out_of_policy: ask`: a request on one of the secret's `hosts` that its `requests` rules block (wrong method or path) | Asked |
+| A secret sent to a host outside its `hosts` | Never: `403`, `blocked_host` |
+| A host that is neither a secret's host nor in `egress` | Never: `403`, `blocked_egress` |
+| A placeholder over plain HTTP, or inside a path-scoped secret's path | Never: `403` |
+
+An approval covers one exact request: the secret, method, host, port, path and the SHA-256 of the body. With `approval: once`, a later request with the identical binding reuses the approval for the rest of the run; any difference, such as another path or body, asks again. With `approval: every`, every request is asked. An approved out-of-policy request for a secret with `approval: never` is reused only for identical requests.
+
+Bodies up to 1 MiB are hashed; a larger body needing approval is denied (`body_too_large`). After 20 questions in one run, further requests are denied without asking (`too_many_approvals`), so a looping agent can't flood the PR with comments.
+
+### Who answers
+
+| `approvals.channel` | Default when | Approver |
+| --- | --- | --- |
+| `github-comment` | The run was started by a pull request or issue event | Anyone with write, maintain or admin permission on the repository, commenting on that PR or issue |
+| `rabbitlock` | Never (set it explicitly); needs `cloud: true` | A GitHub user confirming with a passkey on rabbitlock.com |
+| none | Any other event (push, schedule, manual) | Nobody: denied with reason `no_approver_in_ci` |
+
+### PR or issue comment
+
+The guard itself posts a comment on the PR or issue that started the run, with the job's token. The agent never sees that token. The comment shows the secret, the exact request, the body hash, the reason and the deadline, and the command to answer:
+
+```text
+/rabbitlock approve rl-3f9a1c2b
+/rabbitlock deny rl-3f9a1c2b
+```
+
+The guard checks the comments with backoff (5 seconds, growing to 30), waits out GitHub API rate limits, and acts on the first valid answer. It edits its comment with the outcome. A command counts only if:
+
+- it names this request's id and comes after the guard's comment
+- its author has `admin`, `maintain` or `write` permission (`GET /repos/{repo}/collaborators/{login}/permission`)
+- its author isn't a bot (`github-actions[bot]` and every other `[bot]` account)
+- its author isn't the owner of a token the agent can use against the GitHub API (RabbitLock looks up each such token's user)
+- on a pull request from a fork: its author isn't the PR author or the run's actor
+- with an org policy that lists [`approvers`](/guides/organizations#approvers): its author is one of them
+
+The workflow needs permission to comment:
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write   # comments on PRs
+  issues: write          # comments on issues
+```
+
+The Action uses `${{ github.token }}` for this by default (input `github-token`). If the comment can't be posted, the request is denied with reason `comment_failed`, and the log says which permission is missing.
+
+### Passkey page (rabbitlock channel)
+
+```yaml
+approvals:
+  channel: rabbitlock
+```
+
+With `cloud: true` (see [Organizations](/guides/organizations)), RabbitLock creates an approval on rabbitlock.com and prints its link to the job log as a notice, and lists it in the job summary. The approver signs in with GitHub, sees the exact request and the run, and confirms with a passkey. The first time, they register one. Who may approve: the org policy's `approvers`, else anyone with write access to the repository.
+
+The guard checks the status until it's `approved`, `denied` or `expired`, or the timeout passes. Anything but `approved` is a deny.
+
+### Receipts
+
+Each answer is an `approval_granted` or `denied_approval` receipt with `approvalReason` (`approval_required` or `out_of_policy`), `bodySha256`, and `approval`: the channel, the result, the reason, the approver's GitHub login and id, the channel's id for the request (`rl-…` or `apr_…`), its link, and for the passkey page the WebAuthn assertion (`credential_id`, `client_data_json`, `authenticator_data`, `signature`). The `injected` receipt that follows lists the approval in `approvalIds`. The job summary has a table of every decision with its approver and link.
 
 ## Choose a channel (laptop)
 
@@ -74,5 +153,5 @@ The request and response formats, and how to sign them: [`docs/design/webhook-ap
 On a laptop, `RABBITLOCK_APPROVER=allow` or `RABBITLOCK_APPROVER=deny` answers dialog and terminal prompts without asking. Receipts record the actor as `environment`. It doesn't apply to the webhook channel or to `ci run`.
 
 <Callout type="warn">
-The approval logic, the terminal channel and the webhook channel are covered by automated tests. The OS dialogs themselves are not exercised by an automated end-to-end test yet.
+The approval logic, the terminal channel, the webhook channel and both CI channels are covered by automated tests; the CI channels against local stand-ins for the GitHub API and rabbitlock.com. The OS dialogs themselves are not exercised by an automated end-to-end test yet.
 </Callout>

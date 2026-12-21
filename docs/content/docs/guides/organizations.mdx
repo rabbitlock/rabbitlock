@@ -1,0 +1,168 @@
+---
+title: Organizations
+description: One policy for every repository, short-lived GitHub tokens per job, approvers, and receipts in one place, with the RabbitLock GitHub App.
+---
+
+With `cloud: true`, the agent guard connects to RabbitLock (rabbitlock.com) for four things:
+
+| Feature | What it does |
+| --- | --- |
+| [Org policy](#the-org-policy) | One policy file for the organization. A repository policy may only tighten it |
+| [Short-lived tokens](#short-lived-github-tokens) | A GitHub token minted for the job, limited to that repository and the permissions you ask for, within an org ceiling |
+| [Approvers](#approvers) | Who may approve a blocked request, from a PR comment or on the passkey page |
+| [Central receipts](#central-receipts) | Every run's signed receipts, verified and kept by RabbitLock |
+
+The workflow authenticates with its GitHub Actions OIDC token. There is no RabbitLock API key to store, and no customer secret leaves the runner: RabbitLock reads your policy, mints tokens through its GitHub App, and stores receipts.
+
+## Set up
+
+<Steps>
+<Step>
+
+### Install the GitHub App
+
+Install the RabbitLock GitHub App on the organization, from rabbitlock.com, with access to the repositories that run agents. The App reads `rabbitlock/policy.yml` in the org's `.github` repository and mints tokens; it asks for the permissions it can mint, and `contents: read` on `.github`. Without it, cloud calls fail with `app_not_installed`.
+
+</Step>
+<Step>
+
+### Let the workflow request an OIDC token
+
+```yaml title=".github/workflows/agent.yml"
+permissions:
+  id-token: write        # required for every cloud feature
+  contents: read
+  pull-requests: write   # approval comments on PRs
+```
+
+Without `id-token: write`, `ci run --cloud` stops with: `RabbitLock cloud features need the workflow's OIDC token: add permissions: id-token: write to the job.`
+
+The OIDC request variables (`ACTIONS_ID_TOKEN_REQUEST_URL`, `ACTIONS_ID_TOKEN_REQUEST_TOKEN`) stay with the guard. Like every `ACTIONS_*` variable, they never reach the agent.
+
+</Step>
+<Step>
+
+### Turn on `cloud`
+
+```yaml
+      - uses: rabbitlock/rabbitlock/agent-guard@v0
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        with:
+          cloud: "true"
+          github-token-permissions: contents:read,pull_requests:write
+          command: claude -p "Review this PR"
+```
+
+</Step>
+</Steps>
+
+## The org policy
+
+Commit `rabbitlock/policy.yml` to the organization's `.github` repository. It's a [policy](/reference/policy) (version 2) with optional org-only keys:
+
+```yaml title="<org>/.github/rabbitlock/policy.yml"
+version: 2
+egress: [registry.npmjs.org]
+approvals:
+  out_of_policy: ask              # lets repositories set out_of_policy: ask
+secrets:
+  GITHUB_TOKEN:
+    hosts: [api.github.com, github.com]
+    requests:
+      - methods: [GET]
+      - methods: [POST]
+        path_prefix: /repos/${GITHUB_REPOSITORY}/issues
+  ANTHROPIC_API_KEY:
+    hosts: [api.anthropic.com]
+github_token:                     # ceiling for tokens minted per job
+  permissions: { contents: read, pull_requests: write, issues: write }
+approvers:                        # who may approve a blocked request
+  codeowners: true
+  teams: [platform-security]
+  users: [octocat]
+required: true                    # the dashboard flags agent workflows that don't use the guard
+```
+
+`${GITHUB_REPOSITORY}` is replaced with the repository the job runs in, as in a repository policy.
+
+With `cloud: true`:
+
+- **No repository policy** (the Action's `policy` file doesn't exist): the org policy applies as it is.
+- **A repository policy**: it applies, but only if it's within the org policy. Otherwise the job stops before the agent starts and lists every violation.
+- **No org policy**: the repository policy applies; the summary says the org has none.
+
+The job summary says which policy was used.
+
+### Tightening rules
+
+A repository policy is within the org policy when every one of these holds:
+
+| Field | Rule |
+| --- | --- |
+| `secrets` | Every repository secret is in the org policy |
+| `hosts` | Every repository host is covered by an org host (`*.example.com` covers `api.example.com` and `*.eu.example.com`, not `example.com`) |
+| `requests` | If the org secret has `requests`, the repository secret has them too, and each method of each rule is covered by an org rule: the org rule has no `methods` or lists that method, and its path rule covers the repository's (no path rule covers any path; `path_prefix` covers itself, anything below it, and exact paths below it; `path` covers only the same `path`) |
+| `inject` | A subset of the org's |
+| `approval` | Not weaker. From weakest to strongest: `never`, `once`, `every` |
+| `egress` | When the org sets `egress`, every repository `egress` host is covered by it |
+| `approvals.out_of_policy` | `ask` only if the org policy also says `ask` |
+
+A repository policy without `approvals` uses the org's.
+
+```text
+rabbitlock: The repository policy is wider than the org policy (acme/.github/rabbitlock/policy.yml):
+  - secrets.GITHUB_TOKEN.requests: DELETE any path is not covered by an org request
+  - secrets.STRIPE_KEY is not in the org policy
+```
+
+## Short-lived GitHub tokens
+
+```yaml
+        with:
+          cloud: "true"
+          github-token-permissions: contents:read,pull_requests:write
+```
+
+RabbitLock mints a GitHub App installation token for this job only:
+
+- limited to the repository the job runs in
+- with exactly the permissions you list (GitHub App permission names, `read` or `write`)
+- within the org policy's `github_token.permissions` ceiling. Without a ceiling, only `contents: read` and `metadata: read` can be minted. Asking for more fails the job with `permission_exceeds_policy`
+- expiring after GitHub's installation token lifetime (one hour)
+
+The guard uses it as `GITHUB_TOKEN`'s real value, so the policy must list `GITHUB_TOKEN`; it doesn't need to be in the step's `env:`. The agent still gets a placeholder. The token is masked in the log (`::add-mask::`), never printed, and redacted from receipts. RabbitLock doesn't store it. The job summary records that a minted token was used, its permissions and its expiry.
+
+The CLI flag is `--github-token-permissions contents:read,pull_requests:write`, with `--cloud`.
+
+## Approvers
+
+`approvers` in the org policy narrows who may approve a blocked request:
+
+| Key | Who |
+| --- | --- |
+| `codeowners: true` | Any user or team listed in the repository's `CODEOWNERS` (`.github/CODEOWNERS`, `CODEOWNERS` or `docs/CODEOWNERS`) |
+| `teams` | Members of these teams in the organization |
+| `users` | These GitHub logins |
+
+- **Passkey page** (`approvals.channel: rabbitlock`): RabbitLock checks the approver against this list, or, without `approvers`, requires write access to the repository.
+- **PR comments** (`github-comment`): the commenter needs write access *and*, when `approvers` is set, must be on the list. `CODEOWNERS` is read when the guard starts, before the agent can change it. Team membership is checked through the GitHub API with the comment token; the job's `GITHUB_TOKEN` usually can't read team membership, so with `teams`, use the passkey page or list users.
+
+How approvals work: [Human approvals](/guides/approvals#in-ci).
+
+## Central receipts
+
+At the end of each run, the guard uploads its signed receipts, the run's public signing key and the receipt checkpoint. RabbitLock checks the hash chain and every signature, with the same algorithm as the CLI, and keeps the run under your organization with the result. The job summary links to it:
+
+```text
+Receipts uploaded: https://rabbitlock.com/app/acme/runs/run_… (verified by RabbitLock).
+```
+
+An upload that fails (network, size over 5 MB) is a warning in the log and the summary; it doesn't fail the job. The receipts artifact is still uploaded as usual.
+
+## Reference
+
+- Action inputs: `cloud`, `github-token-permissions`, `github-token`. See [GitHub Actions](/guides/github-actions#action-inputs-and-outputs).
+- CLI flags: [`ci run`](/reference/cli#ci-run).
+- The API between the guard and RabbitLock: [`docs/design/cloud-api.md`](https://github.com/rabbitlock/rabbitlock/blob/main/docs/design/cloud-api.md).
+- `RABBITLOCK_CLOUD_URL` overrides the API base URL (default `https://rabbitlock.com/api/v1`).

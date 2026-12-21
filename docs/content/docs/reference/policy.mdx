@@ -59,6 +59,8 @@ secrets:
 | `secrets_file` | path | none | Laptop, team mode. Set by `team enable`. The encrypted file, relative to the policy file, committed. Ignored by `ci run` |
 | `receipts` | path | `~/.rabbitlock/projects/<project>/receipts.jsonl` | Laptop. Relative to the policy file if set. `ci run` uses `--receipts` instead |
 | `recipients` | list of hex keys, or `{ name, key }` | `[]` | Laptop, team mode. Who can decrypt. Manage with `rabbitlock team` |
+| `approvals` | map | unset | CI. Who answers approvals, how long they have, and whether out-of-policy requests may be asked about. See [`approvals`](#approvals) |
+| `github_token`, `approvers`, `required` | | | Org policy only. See [Org policy keys](#org-policy-keys) |
 
 ## Per-secret fields
 
@@ -67,7 +69,7 @@ secrets:
 | `hosts` | list | required, non-empty | Exact host names, or one leading wildcard. See [Host matching](#host-matching) |
 | `requests` | list | none (any request to an allowed host) | Version 2 only. See [`requests`](#requests) |
 | `inject` | list of `header`, `url`, `body` | `[header]` | Where the placeholder may be replaced with the real value. See [`inject`](#inject) |
-| `approval` | `never` \| `once` \| `every` | `never` | See [Approvals](/guides/approvals). In CI there is no approver yet, so `once` and `every` are denied |
+| `approval` | `never` \| `once` \| `every` | `never` | See [Approvals](/guides/approvals). In CI, answered from a PR or issue comment or the passkey page; see [`approvals`](#approvals) |
 
 ## `requests`
 
@@ -129,6 +131,49 @@ A connection to any other host gets a `403` and a `blocked_egress` receipt. Traf
 
 Only `ci run` backs this with a firewall. On a laptop, `egress` applies to traffic that goes through the proxy; RabbitLock doesn't stop a tool that ignores the proxy settings.
 
+## `approvals`
+
+How `rabbitlock ci run` handles a request that needs a person. Laptop commands ignore it; they use `--approval-channel`.
+
+```yaml
+approvals:
+  channel: github-comment    # or rabbitlock
+  timeout: 10m
+  out_of_policy: ask
+```
+
+| Field | Values | Default | Meaning |
+| --- | --- | --- | --- |
+| `channel` | `github-comment`, `rabbitlock` | `github-comment` when the run was started by a pull request or issue event; otherwise none (every approval is denied with `no_approver_in_ci`) | Where the approver answers: a comment on the PR or issue, or the passkey page on rabbitlock.com (needs `cloud: true`) |
+| `timeout` | `90s`, `10m`, `1h`, or a number of seconds; at most `6h` | `10m` | How long each request waits. No answer is a deny |
+| `out_of_policy` | `ask`, `deny` | `deny` | `ask`: a request that a secret's `requests` rules block, on one of that secret's `hosts`, is held for approval instead of denied |
+
+A secret sent to a host outside its `hosts`, and a host not in `egress`, are never approvable. An approval is bound to the secret, method, host, port, path and the SHA-256 of the body. Details: [Approvals in CI](/guides/approvals#in-ci).
+
+## Org policy keys
+
+The org policy is `rabbitlock/policy.yml` in the organization's `.github` repository, used with `cloud: true`. It's a version 2 policy that may also have these keys; a repository policy with any of them is an error.
+
+```yaml
+github_token:
+  permissions: { contents: read, pull_requests: write, issues: write }
+approvers:
+  codeowners: true
+  teams: [platform-security]
+  users: [octocat]
+required: true
+```
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `github_token.permissions` | map of GitHub App permission name to `read` or `write` | The most a job may ask for with `github-token-permissions`. Unset: `contents: read` and `metadata: read` only |
+| `approvers.codeowners` | `true` or `false` (default) | Users and teams in the repository's `CODEOWNERS` may approve |
+| `approvers.teams` | list of team slugs in the organization | Their members may approve |
+| `approvers.users` | list of GitHub logins | They may approve |
+| `required` | `true` or `false` (default) | The RabbitLock dashboard flags agent workflows that don't use the guard |
+
+Without `approvers`, anyone with write access to the repository may approve. A repository policy must be within the org policy: see [Tightening rules](/guides/organizations#tightening-rules).
+
 ## `${GITHUB_REPOSITORY}`
 
 `rabbitlock ci run` replaces every `${GITHUB_REPOSITORY}` in the file with the `GITHUB_REPOSITORY` environment variable (`owner/repo`) before parsing it. It stops with an error if the variable is unset or not of that form. Other commands don't expand it.
@@ -150,6 +195,8 @@ Malformed entries are errors, never guesses. A typo must not silently widen or d
 - an empty `requests` list, a rule with no fields, lowercase methods, both `path` and `path_prefix`, or an invalid path
 - an `inject` list that is empty, repeats a value, or has a value other than `header`, `url` or `body`
 - an `approval` value other than `never`, `once` or `every`
+- an `approvals` block with an unknown channel, a timeout that isn't a duration up to `6h`, or `out_of_policy` other than `ask` or `deny`
+- org policy keys (`github_token`, `approvers`, `required`) in a repository policy, or malformed ones in the org policy
 - a `project` id with characters other than `a-z`, `0-9` and `-`
 - `recipients` entries that aren't a hex key or `{ name, key }`
 

@@ -7,11 +7,16 @@ description: Variables RabbitLock reads, sets for the agent, and keeps from it.
 
 | Variable | Purpose |
 | --- | --- |
-| each secret named in the policy | The real value. Must be set in the step's environment |
+| each secret named in the policy | The real value. Must be set in the step's environment, except `GITHUB_TOKEN` when `--github-token-permissions` mints it |
 | `GITHUB_REPOSITORY` | Replaces `${GITHUB_REPOSITORY}` in the policy |
 | `GITHUB_STEP_SUMMARY` | Where the summary is appended |
 | `GITHUB_EVENT_PATH` | Copied to a file the agent can read |
 | `RUNNER_TEMP` | Where RabbitLock's private directory is created (else the system temp directory) |
+| `RABBITLOCK_GITHUB_TOKEN` | The token the guard uses for [approval comments](/guides/approvals#pr-or-issue-comment). The Action sets it from its `github-token` input. Falls back to `GITHUB_TOKEN`. Never passed to the agent |
+| `GITHUB_API_URL`, `GITHUB_SERVER_URL`, `GITHUB_RUN_ID`, `GITHUB_ACTOR`, `GITHUB_TRIGGERING_ACTOR` | Approval comments: the API, the run link, and who can't approve on a fork PR. The PR or issue number comes from `GITHUB_EVENT_PATH` |
+| `RABBITLOCK_CLOUD_URL` | The RabbitLock API base URL for `--cloud`. Default `https://rabbitlock.com/api/v1` |
+| `ACTIONS_ID_TOKEN_REQUEST_URL`, `ACTIONS_ID_TOKEN_REQUEST_TOKEN` | Set by GitHub Actions with `permissions: id-token: write`. `--cloud` uses them to get an OIDC token with audience `rabbitlock`. Never passed to the agent |
+| `GITHUB_JOB` | The job name sent with uploaded receipts (`--cloud`) |
 
 ## Read on your laptop
 
@@ -58,4 +63,4 @@ In CI only:
 
 ## Test only
 
-`RABBITLOCK_TEST_UPSTREAM` and `RABBITLOCK_TEST_UPSTREAM_CA` route intercepted hosts to a local test server. `RABBITLOCK_TEST_ISOLATION=1` enables the Linux isolation test. They exist for RabbitLock's own test suite. Don't set them in normal use.
+`RABBITLOCK_TEST_UPSTREAM` and `RABBITLOCK_TEST_UPSTREAM_CA` route intercepted hosts to a local test server. `RABBITLOCK_TEST_ISOLATION=1` enables the Linux isolation test. `RABBITLOCK_APPROVAL_POLL_MS` shortens the CI approval polling interval. They exist for RabbitLock's own test suite. Don't set them in normal use.

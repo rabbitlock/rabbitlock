@@ -44,7 +44,7 @@ The Action is `rabbitlock/rabbitlock/agent-guard@v0` (RabbitLock 0.5.0 or later)
        hosts: [api.anthropic.com]
    ```
 
-   Don't add `git-receive-pack` (push), `/graphql` or `DELETE` unless the job needs them, and say what each one allows. Leave `approval` out: CI has no approver yet, so `once` and `every` are always denied. Keep the workflow's `permissions:` as narrow as the job allows. Write the file only after the user agrees.
+   Don't add `git-receive-pack` (push), `/graphql` or `DELETE` unless the job needs them, and say what each one allows. Leave `approval` out unless the user wants a person to approve each use: in CI, `once` and `every` wait for a maintainer's `/rabbitlock approve` comment on the PR or issue (the workflow then needs `pull-requests: write` or `issues: write`), and are denied in runs not started by a PR or issue. Keep the workflow's `permissions:` as narrow as the job allows. Write the file only after the user agrees.
 
 3. **Change the workflow**, then show the user the diff:
    - `runs-on` must be a Linux runner, for example `ubuntu-latest`.

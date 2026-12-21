@@ -59,7 +59,7 @@ Every connection from the agent goes through the proxy:
 | A placeholder sent to a host not allowed for that secret | `403` | `blocked_host` |
 | A placeholder on an allowed host, but the method or path isn't allowed | `403` | `blocked_request` |
 | A placeholder over plain HTTP | `403` | `blocked_insecure` |
-| The secret needs approval | `403`: there's no approver in CI yet | `denied_approval` |
+| The secret needs approval (or, with `out_of_policy: ask`, the rules block it on an allowed host) | Held until a person approves from a PR comment or the passkey page; `403` if denied or unanswered | `approval_granted` or `denied_approval` |
 | A host that is neither a secret's host nor in `egress` | `403` | `blocked_egress` |
 | A host in `egress` | Tunneled untouched; it can only carry placeholders | none |
 | A response from a secret's host that contains a real value | Value replaced with its placeholder | `scrubbed_response` |

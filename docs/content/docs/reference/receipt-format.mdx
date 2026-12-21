@@ -25,7 +25,8 @@ One JSON object per line. On a laptop the log is `~/.rabbitlock/projects/<projec
 | `count` | `scrubbed_response` | how many real values were replaced |
 | `approvalId` | `approval_granted`, `denied_approval` | id of this approval decision |
 | `approvalIds` | `injected`, `upstream_error` | the approvals this use relied on |
-| `approval` | `approval_granted`, `denied_approval` | `{ channel, result, reason, actor }`. `channel` is `dialog`, `terminal`, `webhook`, `override` or `ci`; `result` is `once`, `session` or `deny`; `actor` identifies who answered, when someone did |
+| `approval` | `approval_granted`, `denied_approval` | `{ channel, result, reason, actor }`. `channel` is `dialog`, `terminal`, `webhook`, `override`, `ci` (no approver), `github-comment` or `rabbitlock`; `result` is `once`, `session` or `deny`; `actor` identifies who answered, when someone did. In CI also `approver` (`{ login, id }` on GitHub), `id` (`rl-…` comment id or `apr_…` approval id), `url`, `decisionUrl` (the approving comment), and for `rabbitlock` `decidedAt` and `assertion` (the passkey's WebAuthn assertion) |
+| `approvalReason`, `bodySha256` | `approval_granted`, `denied_approval` (CI) | `approval_required` or `out_of_policy`, and the SHA-256 of the request body the approval is bound to (`null` for no body) |
 | `error` | `upstream_error` | network error code |
 | `command`, `sandbox`, `approvalChannel` | `session_start` | the launched command, the isolation in use (`ci-user` or `none` in CI) and the approval channel |
 | `command` | `generated` | charset, length and hand-off mode |

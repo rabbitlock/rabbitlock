@@ -70,6 +70,11 @@ The Action runs `rabbitlock ci run`, which:
 - **Scrubs responses.** A real value echoed back by an allowed API is replaced with its placeholder before the agent sees it.
 - **Refuses to start** if `actions/checkout` persisted a credential in `.git/config`, or if a workspace file contains a real secret value.
 - **Signs a receipt for every decision.** A hash-chained, Ed25519-signed log, summarized in the job summary and uploaded as an artifact.
+- **Holds requests that need a person.** A secret with `approval: once` or `every`, or (with `approvals.out_of_policy: ask`) a request its method or path rules block, waits until a maintainer comments `/rabbitlock approve <id>` on the PR or issue, or approves with a passkey on rabbitlock.com. The approval is bound to that exact request. [Approvals](https://rabbitlock.com/docs/guides/approvals)
+
+### For organizations (`cloud: true`)
+
+With the RabbitLock GitHub App and `permissions: id-token: write` (required for every cloud feature), the Action enforces one org policy across repositories (a repository policy may only tighten it), mints a short-lived `GITHUB_TOKEN` per job with the permissions you list, and uploads the signed receipts to RabbitLock. [Organizations](https://rabbitlock.com/docs/guides/organizations)
 
 ## Limits
 
@@ -77,7 +82,7 @@ The Action runs `rabbitlock ci run`, which:
 - HTTP/1.1 only. HTTP/2 and WebSocket traffic to the secrets' hosts is not intercepted.
 - Response scrubbing needs uncompressed responses. RabbitLock asks for them; a server that compresses anyway is not scrubbed.
 - Files the runner user made world-readable outside the workspace can be read by the agent.
-- No approver in CI yet. Secrets with `approval: once` or `every` are denied.
+- Approvals in CI need a run started by a PR or issue (for comments), or `cloud: true` (for the passkey page). Otherwise they're denied.
 - RabbitLock controls which requests get a secret, not what an allowed request does. Keep `permissions:` narrow.
 
 Details: [Limits](https://rabbitlock.com/docs/reference/limits) · [Security](https://rabbitlock.com/docs/security) · [How CI isolation works](https://rabbitlock.com/docs/concepts/ci-isolation)

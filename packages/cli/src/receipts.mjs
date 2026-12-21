@@ -291,3 +291,8 @@ export function readReceipts(filePath, tail) {
   const contents = readIfPresent(filePath);
   return contents ? parseReceiptLines(contents, tail) : [];
 }
+
+/** The signed checkpoint file that seals `filePath` (under RABBITLOCK_HOME). */
+export function receiptCheckpointPath(filePath) {
+  return receiptPaths(filePath).checkpoint;
+}

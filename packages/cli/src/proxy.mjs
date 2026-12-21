@@ -128,8 +128,10 @@ function deny(res, status, message) {
  *   the agent sees it.
  *
  * `egress` overrides the policy's egress list (null: any host; []: only the policy's secret hosts).
+ * `approveOutOfPolicy` (CI): a request that a secret's method/path rules block on one of its hosts
+ * is held and sent to `approvalGate` with `outOfPolicy` instead of being denied outright.
  */
-export async function startProxy({ policy, placeholders, values, contextFor, approvalGate, receipt, egress = policy.egress }) {
+export async function startProxy({ policy, placeholders, values, contextFor, approvalGate, receipt, egress = policy.egress, approveOutOfPolicy = false }) {
   const intercepted = interceptHosts(policy);
   const shouldIntercept = (host) => intercepted.some((pattern) => hostMatches(pattern, host));
   const routing = loadTestRouting();
@@ -264,7 +266,8 @@ export async function startProxy({ policy, placeholders, values, contextFor, app
         const pathScoped = rule.requests?.some((request) => request.path !== undefined || request.path_prefix !== undefined);
         return (pathScoped && pathnameContainsPlaceholder) || !secretAllowedForRequest(rule, req.method, base.path);
       });
-      if (blocked.length > 0) {
+      const outOfPolicy = approveOutOfPolicy && !pathnameContainsPlaceholder && blocked.every((name) => injected.includes(name)) ? blocked : [];
+      if (blocked.length > 0 && !outOfPolicy.length) {
         receipt({ ...base, decision: "blocked_request", blocked });
         return deny(res, 403, `${blocked.join(", ")} is not allowed for this method or path`);
       }
@@ -272,8 +275,15 @@ export async function startProxy({ policy, placeholders, values, contextFor, app
       const abort = () => controller.abort();
       if (closing || res.destroyed) return deny(res, 503, "session closed");
       res.once("close", abort);
+      // The body, read on demand, binds an approval to the exact request.
+      const readForApproval = async () => {
+        body ??= await readBody(req, MAX_BODY_BYTES);
+        return body.complete ? Buffer.concat(body.chunks) : null;
+      };
       const pending = injected.length === 0 ? Promise.resolve({ ok: true })
-        : approvalGate(injected, { host, port, method: req.method, path: base.path }, { signal: controller.signal });
+        : approvalGate(injected, { host, port, method: req.method, path: base.path }, {
+          signal: controller.signal, body: readForApproval, ...(outOfPolicy.length && { outOfPolicy }),
+        });
       approvals.set(controller, pending);
       let approval;
       try {
