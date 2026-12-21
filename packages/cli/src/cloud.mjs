@@ -8,7 +8,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 export const DEFAULT_CLOUD_URL = "https://rabbitlock.com/api/v1";
 export const OIDC_AUDIENCE = "rabbitlock";
-export const MAX_RUN_UPLOAD_BYTES = 5 * 1024 * 1024;
+// The request must stay under the 4.5 MB body limit of rabbitlock.com's host, JSON escaping included.
+export const MAX_RUN_UPLOAD_BYTES = 4 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 30000;
 const ATTEMPTS = 3;
 
@@ -166,7 +167,7 @@ export function createCloudClient({ env = process.env, fetch: fetchImpl = global
     async uploadRun({ job, publicKey, checkpoint, receipts }) {
       const body = { job, public_key: publicKey, checkpoint, receipts };
       if (Buffer.byteLength(JSON.stringify(body)) > MAX_RUN_UPLOAD_BYTES) {
-        throw new CloudError(413, "too_large", "Receipts are larger than the 5 MB upload limit.");
+        throw new CloudError(413, "too_large", "Receipts are larger than the 4 MB upload limit.");
       }
       const data = await call("POST", "/runs", body);
       return { id: data.id ?? null, url: typeof data.url === "string" ? data.url : null, verified: data.verified === true };

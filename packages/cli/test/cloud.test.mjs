@@ -58,7 +58,7 @@ test("cloud client: OIDC token with audience rabbitlock, every endpoint of the c
     const uploaded = await client.uploadRun({ job: "j", publicKey: "k", checkpoint: { a: 1 }, receipts: "{}\n" });
     assert.deepEqual(uploaded, { id: "run_test1", url: `${cloud.url.replace("/api/v1", "")}/app/o/runs/run_test1`, verified: true });
     assert.deepEqual(cloud.state.runs[0], { job: "j", public_key: "k", checkpoint: { a: 1 }, receipts: "{}\n" });
-    await assert.rejects(client.uploadRun({ job: "j", publicKey: "k", checkpoint: {}, receipts: "x".repeat(5 * 1024 * 1024) }), /5 MB/);
+    await assert.rejects(client.uploadRun({ job: "j", publicKey: "k", checkpoint: {}, receipts: "x".repeat(4 * 1024 * 1024 + 1) }), /4 MB/);
     assert.equal(cloud.state.oidcRequests.length, 1, "the OIDC token is reused until it nears expiry");
 
     const wrongAudience = createCloudClient({ env: { ...cloud.env, ACTIONS_ID_TOKEN_REQUEST_TOKEN: "nope" } });

@@ -56,7 +56,7 @@ Approver signs in with GitHub (App user OAuth), the server checks they are allow
 ## Receipts
 
 ### POST /runs
-Body: `{ "job": "<GITHUB_JOB>", "public_key": "<base64 raw Ed25519 public key>", "checkpoint": { … as written by the CLI }, "receipts": "<JSONL text>" }` (max 5 MB).
+Body: `{ "job": "<GITHUB_JOB>", "public_key": "<base64 raw Ed25519 public key>", "checkpoint": { … as written by the CLI }, "receipts": "<JSONL text>" }` (receipts at most 4 MB, so the request stays under the host's 4.5 MB body limit).
 Server verifies the hash chain and signatures (same algorithm as packages/cli/src/receipts.mjs) and stores the run with `verified: true|false`.
 201 `{ "id": "run_<random>", "url": "https://rabbitlock.com/app/<owner>/runs/<id>", "verified": true }`
 

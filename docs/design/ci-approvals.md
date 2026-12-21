@@ -36,7 +36,7 @@ The gate serializes questions (one at a time), stops asking after 20 per run (`t
 - **Base URL:** `RABBITLOCK_CLOUD_URL`, default `https://rabbitlock.com/api/v1`; HTTPS, or HTTP on loopback for tests. Redirects are refused. GETs retry 3 times on network errors, 5xx and 429; POSTs don't (no duplicate approvals or runs).
 - **Policy:** `GET /policy` first. Repository file (the `--policy` path, default `.github/rabbitlock.yml`) present: it must satisfy `policyWithin(org, repo)` or the run stops listing every violation; the enforced policy is the repository's, with the org's `approvals` when the repository has none, and the org's `approvers`. Absent: the org policy. No org policy: the repository policy.
 - **Minted token:** `--github-token-permissions` → `POST /token`; requires `GITHUB_TOKEN` in the policy; the token becomes `GITHUB_TOKEN`'s real value (the step's value, if any, is ignored and is also kept out of the agent's environment). `::add-mask::` is written before anything else can print it; receipts redact it like any value. The summary states permissions and expiry.
-- **Upload:** after the receipt check, `POST /runs` with `GITHUB_JOB`, the raw 32-byte Ed25519 public key (base64), the checkpoint JSON (as stored under `RABBITLOCK_HOME/receipt-checkpoints`) and the receipts file. Over 5 MB, or any error: a `::warning` and a summary line; the exit code is the agent's.
+- **Upload:** after the receipt check, `POST /runs` with `GITHUB_JOB`, the raw 32-byte Ed25519 public key (base64), the checkpoint JSON (as stored under `RABBITLOCK_HOME/receipt-checkpoints`) and the receipts file. Receipts over 4 MB, or any error: a `::warning` and a summary line; the exit code is the agent's.
 
 ## `policyWithin(org, repo)`
 
