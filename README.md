@@ -6,7 +6,7 @@ An AI agent in CI reads text that anyone can write: PR titles, issues, comments,
 
 RabbitLock runs the agent as an isolated user that holds only placeholders. The real value is added on the wire, and only to requests your policy allows: this host, this method, this path. Every other connection is blocked by the kernel or by RabbitLock's proxy. Every decision leaves a signed receipt in the job summary.
 
-> **Status:** 0.5.0 is not released yet. The Action and `rabbitlock ci run` are on `main`. Linux runners only.
+> **Status:** 0.5.0, released 2026-12-21. The Action is `rabbitlock/rabbitlock/agent-guard@v0`. Linux runners only.
 
 ## GitHub Actions
 
@@ -25,7 +25,7 @@ jobs:
         with:
           persist-credentials: false   # required: git gets the token's placeholder instead
       - run: npm install -g @anthropic-ai/claude-code
-      - uses: rabbitlock/rabbitlock/agent-guard@main
+      - uses: rabbitlock/rabbitlock/agent-guard@v0
         env:                           # real values: only RabbitLock reads them
           GITHUB_TOKEN: ${{ github.token }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

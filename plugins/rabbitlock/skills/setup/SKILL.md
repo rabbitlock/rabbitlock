@@ -22,7 +22,7 @@ Read all of this before you act. Then ask the user which they want, unless they 
 
 ## Set up in GitHub Actions
 
-RabbitLock 0.5.0 is not released yet; until a version tag exists, the Action is `rabbitlock/rabbitlock/agent-guard@main`. It needs a Linux runner. Guide: https://rabbitlock.com/docs/guides/github-actions
+The Action is `rabbitlock/rabbitlock/agent-guard@v0` (RabbitLock 0.5.0 or later). It needs a Linux runner. Guide: https://rabbitlock.com/docs/guides/github-actions
 
 1. **Find the workflows that run an AI agent** in `.github/workflows/`: Claude Code, Codex, Gemini CLI, OpenCode, Aider, or a vendor's agent action. For each, note the command that starts the agent, which secrets it gets (`${{ secrets.NAME }}`, `${{ github.token }}`), and what the agent does with GitHub: read code, comment, review, push. If the workflow uses a vendor's action rather than a command, tell the user that RabbitLock needs the agent started as a command, and propose the equivalent command.
 
@@ -50,7 +50,7 @@ RabbitLock 0.5.0 is not released yet; until a version tag exists, the Action is 
    - `runs-on` must be a Linux runner, for example `ubuntu-latest`.
    - The checkout step needs `with: persist-credentials: false`. RabbitLock refuses to start without it.
    - Install the agent in an earlier step, for example `npm install -g @anthropic-ai/claude-code`.
-   - Replace the step that runs the agent with `uses: rabbitlock/rabbitlock/agent-guard@main`, the agent command in `with: command:`, and the secrets in that step's `env:` (for example `GITHUB_TOKEN: ${{ github.token }}`). Every secret in the policy must be set there.
+   - Replace the step that runs the agent with `uses: rabbitlock/rabbitlock/agent-guard@v0`, the agent command in `with: command:`, and the secrets in that step's `env:` (for example `GITHUB_TOKEN: ${{ github.token }}`). Every secret in the policy must be set there.
    - List non-secret variables the agent needs in `with: env:` (comma separated). Never list a secret there.
    - Don't paste untrusted text such as `${{ github.event.issue.title }}` into `command`. Numbers such as `${{ github.event.pull_request.number }}` are fine.
    - For Claude Code, also set `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"` in `env:` and list it in `with: env:`.

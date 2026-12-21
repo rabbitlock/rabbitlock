@@ -3,10 +3,6 @@ title: Quickstart
 description: Guard an AI agent in GitHub Actions in five minutes. Or run one on your laptop.
 ---
 
-<Callout title="Unreleased">
-The Action and `rabbitlock ci run` are part of 0.5.0, which is not released yet. Until it is, use `rabbitlock/rabbitlock/agent-guard@main`.
-</Callout>
-
 You need a GitHub-hosted Ubuntu runner (or a Linux runner with root or passwordless sudo, `iptables`, `ip6tables` and `setfacl`), Node.js 20 or newer on it, and an agent you run as a command.
 
 <Steps>
@@ -70,7 +66,7 @@ jobs:
         with:
           persist-credentials: false
       - run: npm install -g @anthropic-ai/claude-code
-      - uses: rabbitlock/rabbitlock/agent-guard@main
+      - uses: rabbitlock/rabbitlock/agent-guard@v0
         env:
           GITHUB_TOKEN: ${{ github.token }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

@@ -5,10 +5,6 @@ description: Run an AI agent in a workflow with secrets it can use but can't ste
 
 The agent guard Action runs your agent with [`rabbitlock ci run`](/reference/cli#ci-run). The agent runs as a separate user with no sudo. Its network only reaches RabbitLock's proxy, and it holds placeholders instead of secrets. The proxy adds a real value only to requests your policy allows, and records every decision in signed receipts. How the isolation works: [CI isolation](/concepts/ci-isolation).
 
-<Callout title="Unreleased">
-This describes 0.5.0, which is not released yet. Until a version tag exists, use `rabbitlock/rabbitlock/agent-guard@main`.
-</Callout>
-
 ## Requirements
 
 - A Linux runner. GitHub-hosted `ubuntu-*` runners work as they are.
@@ -32,7 +28,7 @@ jobs:
         with:
           persist-credentials: false                 # 1
       - run: npm install -g @anthropic-ai/claude-code
-      - uses: rabbitlock/rabbitlock/agent-guard@main
+      - uses: rabbitlock/rabbitlock/agent-guard@v0
         env:                                         # 2
           GITHUB_TOKEN: ${{ github.token }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
