@@ -1,35 +1,61 @@
 ---
 title: Environment variables
-description: Variables RabbitLock reads, sets for the agent, and removes.
+description: Variables RabbitLock reads, sets for the agent, and keeps from it.
 ---
 
-## Read by RabbitLock
+## Read by `rabbitlock ci run`
 
 | Variable | Purpose |
 | --- | --- |
-| `RABBITLOCK_HOME` | Directory for the identity and local CA. Default `~/.rabbitlock`. |
-| `RABBITLOCK_SEED_HEX` | Identity seed (64 hex characters) instead of the identity file. Intended for automation. When it's set, the sandbox also hides other processes. |
-| `RABBITLOCK_PASSPHRASE` | Unlocks a passphrase-protected identity without the terminal prompt. Intended for automation; it puts the passphrase in the environment. When it's set, the sandbox also hides other processes. |
-| `RABBITLOCK_APPROVER` | `allow` or `deny` answers approval prompts without a dialog |
+| each secret named in the policy | The real value. Must be set in the step's environment |
+| `GITHUB_REPOSITORY` | Replaces `${GITHUB_REPOSITORY}` in the policy |
+| `GITHUB_STEP_SUMMARY` | Where the summary is appended |
+| `GITHUB_EVENT_PATH` | Copied to a file the agent can read |
+| `RUNNER_TEMP` | Where RabbitLock's private directory is created (else the system temp directory) |
+
+## Read on your laptop
+
+| Variable | Purpose |
+| --- | --- |
+| `RABBITLOCK_HOME` | Directory for the identity, local CA, projects and receipt checkpoints. Default `~/.rabbitlock` |
+| `RABBITLOCK_SEED_HEX` | Identity seed (64 hex characters) instead of the identity file. Intended for automation. When it's set, the sandbox also hides other processes |
+| `RABBITLOCK_PASSPHRASE` | Unlocks a passphrase-protected identity without the terminal prompt. Intended for automation; it puts the passphrase in the environment. When it's set, the sandbox also hides other processes |
+| `RABBITLOCK_APPROVER` | `allow` or `deny` answers dialog and terminal approval prompts without asking |
+| `RABBITLOCK_APPROVAL_WEBHOOK_URL` | The approval receiver, for `--approval-channel webhook` |
+| `RABBITLOCK_APPROVAL_WEBHOOK_PUBLIC_KEY` | The receiver's Ed25519 public key (DER SPKI, unpadded base64url) |
 
 ## Set for the agent
 
 | Variable | Value |
 | --- | --- |
-| each secret named in the policy | its per-session placeholder |
+| each secret named in the policy | its placeholder, new each session |
 | `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`, `http_proxy` | `http://127.0.0.1:<port>` |
 | `NODE_USE_ENV_PROXY` | `1` |
-| `NODE_EXTRA_CA_CERTS` | local CA certificate |
-| `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO` | bundle of system roots plus the local CA |
+| `NODE_EXTRA_CA_CERTS` | the CA certificate |
+| `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO` | bundle of system roots plus the CA |
 | `RABBITLOCK_ACTIVE` | `1` |
 | `RABBITLOCK_SESSION` | session id (also recorded in receipts) |
-| `RABBITLOCK_SANDBOX` | the sandbox in use: `seatbelt`, `bwrap`, `claude-settings`, `off` or `unavailable` |
+| `RABBITLOCK_SANDBOX` | the isolation in use. CI: `ci-user` or `none`. Laptop: `seatbelt`, `bwrap`, `claude-settings`, `off` or `unavailable` |
 
-## Removed from the agent
+In CI only:
 
-- every other `RABBITLOCK_*` variable
+| Variable | Value |
+| --- | --- |
+| `GH_TOKEN` | the `GITHUB_TOKEN` placeholder, if `GITHUB_TOKEN` is in the policy |
+| `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_VALUE_*` | a git credential helper that answers with the `GITHUB_TOKEN` placeholder |
+| `NO_PROXY`, `no_proxy` | empty, so nothing bypasses the proxy |
+| `HOME`, `USER`, `LOGNAME` | the agent user's |
+| `GITHUB_EVENT_PATH` | a copy of the event payload |
+
+## Kept from the agent
+
+**In CI**, the environment is an allowlist. The agent gets only the variables listed in the [GitHub Actions guide](/guides/github-actions#the-agents-environment), the names passed with `--env`, and the variables above. `ACTIONS_*`, `INPUT_*`, `RABBITLOCK_*`, `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_OUTPUT`, `GITHUB_STATE` and `GITHUB_STEP_SUMMARY` are never passed.
+
+**On your laptop**, the agent inherits your environment, minus:
+
+- every `RABBITLOCK_*` variable other than the ones above
 - any variable whose value equals a real secret value, whatever its name
 
 ## Test only
 
-`RABBITLOCK_TEST_UPSTREAM` and `RABBITLOCK_TEST_UPSTREAM_CA` route intercepted hosts to a local test server. They exist for RabbitLock's own test suite. Don't set them in normal use.
+`RABBITLOCK_TEST_UPSTREAM` and `RABBITLOCK_TEST_UPSTREAM_CA` route intercepted hosts to a local test server. `RABBITLOCK_TEST_ISOLATION=1` enables the Linux isolation test. They exist for RabbitLock's own test suite. Don't set them in normal use.

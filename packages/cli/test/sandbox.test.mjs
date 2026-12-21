@@ -37,6 +37,7 @@ test("seatbelt profile denies key reads and protected writes; hides processes on
   assert.ok(profile.includes("rabbitlock.agent.yaml"));
   assert.ok(!profile.includes("process-info"));
   assert.ok(seatbeltProfile(paths, { hideProcesses: true }).includes("(deny process-info* (target others))"));
+  assert.match(seatbeltProfile(paths, { hideProcesses: false, isolateTerminal: true }), /deny file-read\* file-write\*.*\/dev\/tty/);
   assert.ok(seatbeltProfile({ ...paths, home: '/a"b' }, { hideProcesses: false }).includes('"/a\\"b"'));
 });
 
@@ -47,6 +48,8 @@ test("bwrap args mask keys, make protected paths read-only, isolate PIDs when as
   const masked = args.map((a, i) => (a === "/dev/null" ? args[i + 1] : null)).filter(Boolean);
   assert.deepEqual(masked, paths.noRead);
   assert.ok(!bwrapArgs(paths, { hideProcesses: false }).includes("--unshare-pid"));
+  const terminal = bwrapArgs(paths, { hideProcesses: false, isolateTerminal: true });
+  assert.deepEqual(terminal.slice(4, 10), ["--unshare-pid", "--proc", "/proc", "--dev", "/dev", "--new-session"]);
 });
 
 test("claude gets session settings instead of a nested OS sandbox", () => {
@@ -62,6 +65,8 @@ test("claude gets session settings instead of a nested OS sandbox", () => {
   assert.deepEqual(settings.sandbox.filesystem.denyRead, paths.noRead);
   assert.ok(settings.permissions.deny.includes(`Read(/${paths.noRead[0]})`));
   assert.equal(planLaunch("claude", [], paths, { mode: "off", hideProcesses: false }).sandbox, "off");
+  assert.throws(() => planLaunch("sh", [], paths, { mode: "off", isolateTerminal: true }), /require an OS sandbox/);
+  assert.throws(() => planLaunch("claude", [], paths, { mode: "auto", isolateTerminal: true }), /Use dialog approvals/);
 });
 
 const available = planSandbox("true", [], fixture().paths, { hideProcesses: true }).ok;

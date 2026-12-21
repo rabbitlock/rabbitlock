@@ -1,60 +1,67 @@
 ---
 title: How it works
-description: Placeholders, the local proxy, and the six outcomes of every request.
+description: Placeholders, the proxy, the policy checks, and the outcomes of every request.
 ---
+
+RabbitLock has one engine with two ways to start it:
+
+- **`rabbitlock ci run`** (and the GitHub Action) on a CI runner. Secrets come from the step's environment. The agent runs as a separate user behind a firewall. See [CI isolation](/concepts/ci-isolation).
+- **`rabbitlock run`** on your laptop. Secrets come from an encrypted file. The agent runs in an OS sandbox. See [Agent sandbox](/concepts/sandbox).
 
 ## The flow
 
-`rabbitlock run -- <agent>` does this before the agent starts:
+Before the agent starts, RabbitLock:
 
-1. **Loads the policy** (`rabbitlock.agent.yaml`). RabbitLock looks in the current directory and then each parent directory.
-2. **Decrypts the secrets file** inside RabbitLock's own process, using your identity. If the file's integrity check fails, the run stops.
-3. **Creates a placeholder** for each secret named in the policy: `rl_ph_<NAME>_<128-bit random>`, new every session.
-4. **Starts a proxy** on `127.0.0.1` at a random port.
-5. **Launches the agent** in a [sandbox](/concepts/sandbox), with placeholders and proxy settings in its environment, and without any real value or RabbitLock key material.
+1. **Loads the policy**: `.github/rabbitlock.yml` in CI, `rabbitlock.agent.yaml` on a laptop.
+2. **Gets the real values** of the secrets the policy names: from its environment in CI, or by decrypting the secrets file with your identity on a laptop.
+3. **Creates a placeholder** for each: `rl_ph_<NAME>_<128-bit random>`, new every session.
+4. **Starts a proxy** on `127.0.0.1` at a random port, with a CA it uses to inspect requests to the secrets' hosts.
+5. **Launches the agent** isolated from RabbitLock, with placeholders, proxy and CA settings in its environment and no real value.
 
 ```text
   agent  ──(placeholder)──▶  RabbitLock proxy  ──(real token)──▶  api.github.com
                                     │
                                     ├─ is this secret allowed on this host?
-                                    ├─ does a human need to approve?
-                                    └─ write a receipt (never the value)
+                                    ├─ for this method and path?
+                                    ├─ in this part of the request?
+                                    ├─ does a person need to approve?
+                                    ├─ scrub real values from the response
+                                    └─ sign a receipt (never the value)
 ```
 
 ## Placeholders
 
-Tools pass the placeholder around exactly as they would the real token. RabbitLock finds it in:
+Tools pass the placeholder around exactly as they would the real token. RabbitLock looks for it in the request headers (including inside `Authorization: Basic`, as git sends), the URL, and JSON, form and `text/*` bodies up to 1 MiB.
 
-- request **headers**, including inside `Authorization: Basic` credentials (git over HTTPS)
-- the **URL**, including query strings (the value is percent-encoded)
-- **request bodies**: JSON (`application/json`, `*+json`), form (`application/x-www-form-urlencoded`) and `text/*`. The body must be at most 1 MiB and uncompressed. Each value is escaped for its format (JSON string escaping, URL encoding), and `Content-Length` is recomputed.
+It replaces the placeholder only where the secret's [`inject`](/reference/policy#inject) setting allows: headers by default, plus `url` or `body` if listed. A placeholder anywhere else is forwarded unchanged. That's deliberate. An agent told to paste `$GITHUB_TOKEN` into a PR comment posts the placeholder, not the token.
 
-Larger, compressed or multipart bodies pass through untouched, so they can only carry the placeholder.
+## The outcomes of a request
 
-## The six outcomes
-
-For hosts listed in your policy, RabbitLock terminates TLS with a certificate from its local CA, inspects the request, and re-sends it upstream over normally verified TLS. Every request ends one of these ways:
+For the secrets' hosts, RabbitLock terminates TLS with a certificate from its CA, inspects the request, and re-sends it upstream over normally verified TLS.
 
 | Request | Result | Receipt |
 | --- | --- | --- |
-| Placeholder for a secret allowed on this host, approval passes | Real value swapped in, forwarded | `injected` |
-| Placeholder for a secret **not** allowed on this host | `403`; never leaves your machine | `blocked_host` |
-| Approval required and denied, timed out or unavailable | `403`; never leaves your machine | `denied_approval` |
+| Placeholder for a secret allowed on this host, method and path; approval passes | Real value swapped in, forwarded | `injected` |
+| Placeholder for a secret **not** allowed on this host | `403`; never leaves the machine | `blocked_host` |
+| Allowed host, but the method or path matches no `requests` rule | `403` | `blocked_request` |
+| Approval required and denied, timed out or unavailable | `403` | `denied_approval` |
 | Placeholder sent over plain HTTP | `403`; secrets are never injected over cleartext | `blocked_insecure` |
-| Host not in your policy | Tunneled untouched; it can only carry placeholders | none |
-| No placeholder in the request | Forwarded unchanged | none |
+| Host that is neither a secret's host nor in `egress` (when `egress` applies) | `403` | `blocked_egress` |
+| Host in `egress`, or any host when `egress` is unset on a laptop | Tunneled untouched; it can only carry placeholders | none |
+| No placeholder in the request to a secret's host | Forwarded unchanged | none |
+| A response that contains a real value | The value is replaced with its placeholder | `scrubbed_response` |
 
-The destination used for both the policy check and the upstream connection is the host the agent actually connected to (the `CONNECT` target). A forged `Host` header can't redirect a secret.
+The destination used for the policy check and the upstream connection is the host the agent actually connected to (the `CONNECT` target). With a version 2 policy, a request whose `Host` header doesn't match it is blocked. A forged `Host` header can't redirect a secret.
 
 ## What the agent's environment contains
 
 | Variable | Value |
 | --- | --- |
 | Each secret named in the policy | its placeholder |
-| `HTTPS_PROXY`, `HTTP_PROXY` (and lowercase) | the broker |
+| `HTTPS_PROXY`, `HTTP_PROXY` (and lowercase) | the proxy |
 | `NODE_USE_ENV_PROXY` | `1` |
-| `NODE_EXTRA_CA_CERTS` | the local CA certificate |
-| `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO` | system roots plus the local CA |
-| `RABBITLOCK_ACTIVE`, `RABBITLOCK_SESSION` | `1` and the session id |
+| `NODE_EXTRA_CA_CERTS` | the CA certificate |
+| `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO` | system roots plus the CA |
+| `RABBITLOCK_ACTIVE`, `RABBITLOCK_SESSION`, `RABBITLOCK_SANDBOX` | `1`, the session id, and the isolation in use |
 
-Removed before launch: every other `RABBITLOCK_*` variable (including `RABBITLOCK_SEED_HEX`), and any variable whose value equals a real secret, whatever its name.
+In CI the rest of the environment is an allowlist, and `GITHUB_TOKEN` also gets `GH_TOKEN` and a git credential helper. On a laptop the agent inherits your environment, minus every other `RABBITLOCK_*` variable and any variable whose value equals a real secret. Full list: [Environment variables](/reference/environment).

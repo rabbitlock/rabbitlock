@@ -5,7 +5,7 @@ import './global.css';
 export const metadata: Metadata = {
   metadataBase: new URL('https://rabbitlock.com'),
   title: { default: 'RabbitLock Docs', template: '%s | RabbitLock Docs' },
-  description: 'Documentation for RabbitLock, the credential broker for coding agents.',
+  description: 'Documentation for RabbitLock: secrets your AI agents can use but can\'t steal.',
   icons: { icon: '/docs/rabbitlock-mark.svg' },
 };
 

@@ -3,9 +3,36 @@ title: Changelog
 description: Releases and what's planned next.
 ---
 
+## 0.5.0 (unreleased)
+
+RabbitLock is now **secrets your AI agents can use but can't steal**, starting with AI agents in CI.
+
+### Added
+
+- **`rabbitlock ci run`** for Linux CI runners. The agent runs as the unprivileged user `rabbitlock-agent` with no sudo. iptables (IPv4 and IPv6) limits its network to RabbitLock's proxy. Secrets are read from the step's environment, and the agent gets an allowlisted environment with placeholders, `GH_TOKEN` and a git credential helper. It refuses checkouts that persisted credentials and workspace files that contain a real secret value. It verifies the receipts and writes a job summary. See [GitHub Actions](/guides/github-actions) and [CI isolation](/concepts/ci-isolation).
+- **The agent guard Action**, `rabbitlock/rabbitlock/agent-guard`: runs `ci run` and uploads the signed receipts as an artifact.
+- **Policy version 2:** `requests` rules per secret, on `methods`, `path` and `path_prefix`. `rabbitlock policy migrate` upgrades a version 1 policy.
+- **`inject`** per secret: where the placeholder may be swapped, `header` (default), `url` or `body`.
+- **`egress`**: hosts the agent may reach without a secret. `ci run` blocks every other host by default; `rabbitlock run` does when `egress` is set.
+- **`${GITHUB_REPOSITORY}`** in policies used by `ci run`.
+- **Response scrubbing:** real values in responses from the secrets' hosts are replaced with their placeholders, including across chunk boundaries.
+- **Signed receipts:** every receipt is hash-chained and Ed25519-signed. `rabbitlock receipts verify` checks the chain; `rabbitlock receipts export --format jsonl|otlp|ocsf` exports a verified snapshot. Unsigned receipts from earlier versions stay readable as a legacy prefix.
+- **New receipt decisions:** `blocked_request`, `blocked_egress`, `scrubbed_response`, `approval_granted`.
+- **Approval channels** for `rabbitlock run`: `--approval-channel dialog|terminal|webhook` and `--approval-timeout`. `rabbitlock key approval` prints the key webhook receivers use to verify requests.
+- **`examples/ci-attack-demo`:** a simulated prompt-injected agent, a policy, and guarded and unguarded workflows.
+
+### Changed
+
+- **Breaking: placeholders are swapped only in headers by default.** Earlier versions also swapped them in URLs and in JSON, form and text bodies. An agent that sent a placeholder in a body to an allowed host, for example in a PR comment, published the real value. Secrets that a service expects in a URL or a body now need `inject: [url]` or `inject: [body]`. See [Let your agent set up accounts](/guides/provisioning).
+- Signed receipts record approvals with their channel, result, reason and actor.
+
+### Removed
+
+- The integration matrix page and the plan to configure each agent vendor's own credential features. The adapters (`plan`, `apply`, `check`), platform-log import and a Slack approval relay were built after 0.4.2 but removed before release.
+
 ## 0.4.2 (2026-11-24)
 
-- New positioning: RabbitLock is one credential policy, approval and receipt layer for every coding agent. The CLI's help text and package description say so. No behaviour changes.
+- New positioning (since replaced in 0.5.0): one credential policy, approval and receipt layer for coding agents. The CLI's help text and package description said so. No behaviour changes.
 - Public [roadmap](/roadmap).
 
 ## 0.4.1 (2026-11-24)

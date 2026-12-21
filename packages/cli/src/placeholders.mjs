@@ -29,23 +29,29 @@ function headerValues(headers) {
   return values;
 }
 
-/**
- * Returns the secret names whose placeholders appear in the request URL or headers,
- * including inside a base64 `Authorization: Basic` credential (git over HTTPS).
- */
-export function detectSecrets({ url, headers }, placeholders) {
-  const haystacks = [url, ...headerValues(headers)];
-  const basic = typeof headers.authorization === "string" ? decodeBasic(headers.authorization) : null;
-  if (basic) {
-    haystacks.push(basic);
-  }
+function namesIn(haystacks, placeholders) {
   const found = new Set();
   for (const [name, placeholder] of placeholders) {
-    if (haystacks.some((h) => h.includes(placeholder))) {
-      found.add(name);
-    }
+    if (haystacks.some((h) => h.includes(placeholder))) found.add(name);
   }
   return found;
+}
+
+/**
+ * Secret names whose placeholders appear in the request headers (including inside a base64
+ * `Authorization: Basic` credential, as git over HTTPS sends) and in the URL, separately.
+ */
+export function detectLocations({ url, headers }, placeholders) {
+  const values = headerValues(headers);
+  const basic = typeof headers.authorization === "string" ? decodeBasic(headers.authorization) : null;
+  if (basic) values.push(basic);
+  return { header: namesIn(values, placeholders), url: namesIn([url], placeholders) };
+}
+
+/** Secret names whose placeholders appear anywhere in the request URL or headers. */
+export function detectSecrets(request, placeholders) {
+  const { header, url } = detectLocations(request, placeholders);
+  return new Set([...header, ...url]);
 }
 
 function replaceAll(text, names, placeholders, values) {
@@ -90,8 +96,11 @@ export function substituteBody(text, kind, names, placeholders, values) {
   return out;
 }
 
-/** Swaps placeholders for real values. Only call after policy has approved every name. */
-export function substituteSecrets({ url, headers }, names, placeholders, values) {
+/**
+ * Swaps placeholders for real values: `names` in headers, `urlNames` in the URL (defaults to the
+ * same names). Only call after policy has approved every name.
+ */
+export function substituteSecrets({ url, headers }, names, placeholders, values, urlNames = names) {
   const nextHeaders = {};
   for (const [key, value] of Object.entries(headers)) {
     if (Array.isArray(value)) {
@@ -110,8 +119,46 @@ export function substituteSecrets({ url, headers }, names, placeholders, values)
     }
   }
   let nextUrl = url;
-  for (const name of names) {
+  for (const name of urlNames) {
     nextUrl = nextUrl.split(placeholders.get(name)).join(encodeURIComponent(values[name]));
   }
   return { url: nextUrl, headers: nextHeaders };
+}
+
+/**
+ * Replaces real values with their placeholders in a response stream, including matches split
+ * across chunks. Works on bytes (latin1 maps each byte to one code unit), so binary bodies are safe.
+ */
+export function createScrubber(placeholders, values, onScrub) {
+  const pairs = [...placeholders]
+    .filter(([name]) => typeof values[name] === "string" && values[name].length >= 6)
+    .map(([name, placeholder]) => [name, Buffer.from(values[name], "utf8").toString("latin1"), placeholder]);
+  const keep = Math.max(0, ...pairs.map(([, value]) => value.length - 1));
+  let carry = "";
+  const scrub = (text) => {
+    let out = text;
+    for (const [name, value, placeholder] of pairs) {
+      const parts = out.split(value);
+      if (parts.length > 1) {
+        onScrub(name, parts.length - 1);
+        out = parts.join(placeholder);
+      }
+    }
+    return out;
+  };
+  return {
+    active: pairs.length > 0,
+    write(chunk) {
+      const text = scrub(carry + chunk.toString("latin1"));
+      const cut = Math.max(0, text.length - keep);
+      carry = text.slice(cut);
+      return Buffer.from(text.slice(0, cut), "latin1");
+    },
+    end() {
+      const rest = Buffer.from(scrub(carry), "latin1");
+      carry = "";
+      return rest;
+    },
+    text: (value) => Buffer.from(scrub(Buffer.from(value, "utf8").toString("latin1")), "latin1").toString("utf8"),
+  };
 }

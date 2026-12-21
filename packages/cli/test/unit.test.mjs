@@ -42,7 +42,7 @@ test("detects and substitutes Bearer, Basic and URL placeholders", () => {
 
 test("policy validation rejects malformed entries instead of guessing", () => {
   const ok = parsePolicy("secrets:\n  GH:\n    hosts: [API.GitHub.com, '*.example.com']\n", "/repo/rabbitlock.agent.yaml");
-  assert.deepEqual(ok.secrets.GH, { hosts: ["api.github.com", "*.example.com"], approval: "never" });
+  assert.deepEqual(ok.secrets.GH, { hosts: ["api.github.com", "*.example.com"], approval: "never", inject: ["header"] });
   assert.equal(ok.secretsFile, "/repo/secrets.sops.json");
 
   assert.throws(() => parsePolicy("secrets:\n  gh:\n    hosts: [a.com]\n", "/p"), /must match/);
@@ -97,14 +97,18 @@ test("child env carries placeholders only and drops key material", () => {
 test("approval gate: never/once/every and deny", async () => {
   const policy = { secrets: { N: { approval: "never" }, O: { approval: "once" }, E: { approval: "every" } } };
   const asked = [];
+  const decisions = [];
   const gate = createApprovalGate(policy, async ({ secret }) => {
     asked.push(secret);
     return "session";
-  });
-  for (let i = 0; i < 2; i++) {
-    assert.deepEqual(await gate(["N", "O", "E"], {}), { ok: true });
-  }
+  }, { record: (entry) => decisions.push(entry) });
+  const [first, second] = await Promise.all([gate(["N", "O", "E"], {}), gate(["N", "O", "E"], {})]);
+  assert.equal(first.ok, true);
+  assert.equal(second.ok, true);
+  assert.equal(first.approvalIds[0], second.approvalIds[0]);
+  assert.notEqual(first.approvalIds[1], second.approvalIds[1]);
   assert.deepEqual(asked, ["O", "E", "E"]);
+  assert.deepEqual(decisions.map(({ approval }) => approval.result), ["session", "once", "once"]);
 
   const denyGate = createApprovalGate(policy, async () => "deny");
   assert.deepEqual(await denyGate(["O"], {}), { ok: false, secret: "O" });
@@ -113,6 +117,36 @@ test("approval gate: never/once/every and deny", async () => {
     throw new Error("dialog crashed");
   });
   assert.deepEqual(await throwingGate(["E"], {}), { ok: false, secret: "E" });
+});
+
+test("approval gate denies timeouts, invalid responses, cancelled requests and failed audit writes", async () => {
+  const policy = { secrets: { A: { approval: "once" } } };
+  const decisions = [];
+  const record = (entry) => decisions.push(entry);
+  const timeout = createApprovalGate(policy, () => new Promise(() => {}), { record, channel: "terminal", timeoutMs: 10 });
+  assert.deepEqual(await timeout(["A"], {}), { ok: false, secret: "A" });
+  assert.equal(decisions[0].approval.reason, "timeout");
+  assert.equal(decisions[0].approval.channel, "terminal");
+  assert.equal(decisions[0].approval.actor, undefined);
+
+  const invalid = createApprovalGate(policy, () => "unexpected", { record });
+  assert.equal((await invalid(["A"], {})).ok, false);
+  assert.equal(decisions[1].approval.reason, "invalid_response");
+
+  const aborted = new AbortController();
+  aborted.abort();
+  const cancelled = createApprovalGate(policy, () => assert.fail("cancelled request opened a prompt"), { record });
+  assert.equal((await cancelled(["A"], {}, { signal: aborted.signal })).ok, false);
+  assert.equal(decisions[2].approval.reason, "cancelled");
+
+  let attempts = 0;
+  const audited = createApprovalGate(policy, () => {
+    attempts += 1;
+    return "session";
+  }, { record: () => { if (attempts === 1) throw new Error("failed receipt"); } });
+  await assert.rejects(audited(["A"], {}), /failed receipt/);
+  assert.equal((await audited(["A"], {})).ok, true);
+  assert.equal(attempts, 2);
 });
 
 test("body substitution escapes values for JSON, form and URL", () => {

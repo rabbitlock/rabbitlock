@@ -1,0 +1,18 @@
+# RabbitLock policy for an AI agent in GitHub Actions. Commit it as .github/rabbitlock.yml.
+# ${GITHUB_REPOSITORY} is replaced with the repository the workflow runs in.
+version: 2
+
+# Hosts the agent may reach without a secret. Everything not listed here or below is blocked.
+egress: []
+
+secrets:
+  GITHUB_TOKEN:
+    hosts: [api.github.com, github.com]
+    requests:
+      - methods: [GET]                                    # read anything the token can read
+      - methods: [POST]
+        path_prefix: /repos/${GITHUB_REPOSITORY}/issues   # comment on issues and PRs
+      - methods: [POST]
+        path: /${GITHUB_REPOSITORY}.git/git-upload-pack   # git fetch (not push)
+  # ANTHROPIC_API_KEY:
+  #   hosts: [api.anthropic.com]

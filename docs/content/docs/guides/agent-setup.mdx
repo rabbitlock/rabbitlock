@@ -1,9 +1,9 @@
 ---
 title: Set up with your agent
-description: Tell your coding agent to set up RabbitLock. It installs and configures everything except the parts only you should do.
+description: Tell your coding agent to set up RabbitLock, for an AI agent in GitHub Actions or on your machine. It does everything except the parts only you should do.
 ---
 
-Instead of following the [quickstart](/quickstart) yourself, you can ask your coding agent to do the setup. Paste this into Claude Code, Codex, OpenCode, Cursor or any other agent that can read web pages and run commands:
+Instead of following the [quickstart](/quickstart) yourself, you can ask your coding agent to do the setup. It asks whether you want to guard an AI agent in GitHub Actions or coding agents on your machine. Paste this into Claude Code, Codex, OpenCode, Cursor or any other agent that can read web pages and run commands:
 
 ```text
 Set up RabbitLock for this project: read https://rabbitlock.com/agents.md and follow it.
@@ -17,7 +17,15 @@ In Claude Code you can install the setup skill instead, after which "set up Rabb
 
 On Claude Code versions before 2.1.275, add the marketplace first: `/plugin marketplace add rabbitlock/rabbitlock`, then `/plugin install rabbitlock@rabbitlock`.
 
-## What the agent does
+## What the agent does for GitHub Actions
+
+1. Finds the workflows that run an AI agent, the secrets they use and what they do with GitHub.
+2. Shows you a proposed `.github/rabbitlock.yml`, with `GITHUB_TOKEN` limited to the requests the workflow needs, and writes it after you agree.
+3. Changes the workflow: `persist-credentials: false` on checkout, the agent guard Action in place of the agent step, and the secrets in that step's `env:`. It shows you the diff.
+4. Tells you which repository secrets to add in GitHub's settings, if any are missing. It never asks for their values.
+5. Tells you to push on a branch and check the job summary. It doesn't commit or push unless you ask.
+
+## What the agent does on your machine
 
 1. Checks Node.js and, on Linux, `bubblewrap`. It asks you before installing anything with `sudo`.
 2. Installs the CLI and runs `rabbitlock init --agents-md`, which also adds instructions for future agent sessions to `AGENTS.md`.
@@ -30,10 +38,10 @@ The full instructions it follows are public: [rabbitlock.com/agents.md](https://
 
 ## What stays with you, by design
 
-- **Typing the secrets.** You run `rabbitlock import .env` or `rabbitlock set NAME` in your own terminal. If the agent collected the values, it would have seen them.
-- **Approving the policy.** The policy decides which hosts receive each real credential. The agent proposes it; you decide. Inside a RabbitLock session, the sandbox stops the agent from editing it.
-- **Restarting the agent.** An agent can't put itself under RabbitLock mid-session. Exit and start it again with `rabbitlock run -- <agent>`.
+- **Secret values.** In GitHub, you add them as repository secrets. On your machine, you run `rabbitlock import .env` or `rabbitlock set NAME` in your own terminal. If the agent collected the values, it would have seen them.
+- **Approving the policy.** The policy decides which requests receive each real credential. The agent proposes it; you decide. Inside a RabbitLock session, the sandbox stops the agent from editing it; in CI, policy changes go through your normal review.
+- **Restarting the agent (on your machine).** An agent can't put itself under RabbitLock mid-session. Exit and start it again with `rabbitlock run -- <agent>`.
 
-## After the restart
+## After the restart (on your machine)
 
 The agent can check its own setup with `rabbitlock status` (or `--json`): whether it's running under RabbitLock, which variables hold placeholders, and their allowed hosts. The `AGENTS.md` instructions tell it how to use placeholders, what a RabbitLock `403` means, and to ask you, never the chat, for new secrets.

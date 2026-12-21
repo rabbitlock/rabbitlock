@@ -5,6 +5,8 @@ import os from "node:os";
 import { spawnSync } from "node:child_process";
 
 import { loadLocalCA, localCACertificate } from "../src/ca.mjs";
+import { APPROVAL_CHANNELS, DEFAULT_APPROVAL_TIMEOUT } from "../src/approval.mjs";
+import { approvalWebhookPublicKey } from "../src/approval-webhook.mjs";
 import {
   MIN_PASSPHRASE_LENGTH,
   createIdentity,
@@ -22,21 +24,23 @@ import {
 } from "../src/crypto.mjs";
 import { readHidden } from "../src/prompt.mjs";
 import { rabbitlockHome } from "../src/paths.mjs";
-import { POLICY_FILENAME, SECRET_NAME_PATTERN, examplePolicy, loadPolicy } from "../src/policy.mjs";
+import { POLICY_FILENAME, SECRET_NAME_PATTERN, examplePolicy, findPolicy, loadPolicy, migratePolicy, parsePolicy } from "../src/policy.mjs";
 import { AGENTS_BLOCK, ensureClaudeImport, upsertAgentsBlock } from "../src/agentsmd.mjs";
 import { parseDotenv } from "../src/dotenv.mjs";
 import { cliVersion, collectStatus, formatStatus } from "../src/status.mjs";
 import { addMember, enableTeam, fingerprint, listMembers, removeMember } from "../src/team.mjs";
 import { DEFAULT_LENGTH, entropyBits, generateSecret, handOff, parseHandoff } from "../src/generate.mjs";
-import { createReceiptWriter, readReceipts } from "../src/receipts.mjs";
+import { createReceiptWriter, readReceipts, verifyReceipts } from "../src/receipts.mjs";
+import { EXPORT_FORMATS, exportReceipts } from "../src/receipt-export.mjs";
 import { runBrokered } from "../src/run.mjs";
+import { runCiGuard } from "../src/ci.mjs";
 import { SANDBOX_MODES } from "../src/sandbox.mjs";
 
-const HELP = `rabbitlock - one credential policy for every coding agent
+const HELP = `rabbitlock - secrets your AI agents can use but can't steal
 
-One policy says which hosts each key may reach and which uses need approval.
-The agent gets placeholders; RabbitLock swaps in real credentials only on
-outbound HTTPS requests to allowed hosts, and records a receipt of every use.
+The agent only holds placeholders. RabbitLock's proxy swaps in the real value on
+HTTPS requests the policy allows, blocks everything else, and signs a receipt
+for every use. Runs on your laptop (\`run\`) and in CI (\`ci run\`).
 
 Usage:
   rabbitlock init [--agents-md]       Create your identity and ${POLICY_FILENAME}
@@ -51,15 +55,23 @@ Usage:
   rabbitlock rm NAME                  Remove a secret
   rabbitlock ls                       List secret names and their policy
   rabbitlock key                      Print your public key (teammates add it to share secrets)
+  rabbitlock key approval             Print your approval webhook request verification key
   rabbitlock key protect              Encrypt your identity with a passphrase (or change it)
   rabbitlock key unprotect            Remove the passphrase
   rabbitlock team enable              Share this project's secrets: move them into the repo, encrypted
   rabbitlock team add KEY [--name N]  Give a teammate access (re-encrypts the shared file)
   rabbitlock team remove NAME|KEY     Revoke a teammate's access to future versions
   rabbitlock team ls                  List who can decrypt
+  rabbitlock policy migrate            Upgrade the policy to version 2
   rabbitlock run [--sandbox auto|on|off] [--quiet] -- CMD...
                                       Run an agent with brokered credentials
+  rabbitlock ci run [--receipts PATH] [--isolation user|none] [--env NAME]... -- CMD...
+                                      CI (Linux runners): run an agent as an unprivileged user whose
+                                      network only reaches RabbitLock; secrets come from the environment
   rabbitlock receipts [--tail N]      Show recent receipts
+  rabbitlock receipts verify          Verify receipt signatures and the log checkpoint
+  rabbitlock receipts export --format jsonl|otlp|ocsf
+                                      Export a verified receipt snapshot to stdout
   rabbitlock ca                       Print the local CA certificate path
   rabbitlock ca trust | untrust       Trust the CA in the macOS login keychain (for Go tools such as gh)
 
@@ -70,6 +82,9 @@ Options:
   --sandbox auto|on|off               Isolate the agent from your keys, policy and receipts
                                       (default auto: macOS sandbox-exec, Linux bwrap,
                                       Claude Code via its own sandbox settings)
+  --approval-channel dialog|terminal|webhook
+                                      Select the brokered run approval channel (default dialog)
+  --approval-timeout SECONDS           Time to answer each approval (default 120)
 
 Example:
   rabbitlock run -- claude
@@ -138,7 +153,11 @@ async function main(argv) {
   const args = [...argv];
   const separator = args.indexOf("--");
   const passthrough = separator === -1 ? [] : args.splice(separator).slice(1);
+  const hasPolicyPath = args.includes("--policy");
   const policyPath = takeFlag(args, "--policy");
+  if (hasPolicyPath && (!policyPath || policyPath.startsWith("--") || args.includes("--policy"))) {
+    throw new Error("--policy requires a single file path");
+  }
   const command = args.shift();
 
   switch (command) {
@@ -252,7 +271,8 @@ async function main(argv) {
       const length = lengthArg === undefined ? DEFAULT_LENGTH : Number(lengthArg);
 
       const policy = loadPolicy(policyPath);
-      const { privateKey, publicKey } = keypairFromSeed(await loadSeed());
+      const seed = await loadSeed();
+      const { privateKey, publicKey } = keypairFromSeed(seed);
       const secrets = readSecretsFile(policy.secretsFile, privateKey);
 
       let value;
@@ -273,7 +293,7 @@ async function main(argv) {
       writeSecretsFile(policy.secretsFile, secrets, recipientsFor(policy, publicKey));
       const where = path.relative(process.cwd(), policy.secretsFile);
       if (generate) {
-        createReceiptWriter(policy.receipts, "cli", { [name]: value })({
+        createReceiptWriter(policy.receipts, "cli", { [name]: value }, seed)({
           decision: "generated",
           secrets: [name],
           command: `set --generate (${charset}, ${length} chars, handoff: ${handoff.mode})`,
@@ -317,6 +337,11 @@ async function main(argv) {
 
     case "key": {
       const sub = args.shift();
+      if (sub === "approval") {
+        if (args.length || separator !== -1) throw new Error("Usage: rabbitlock key approval");
+        console.log(approvalWebhookPublicKey(await loadSeed()));
+        return 0;
+      }
       if (sub === "protect" || sub === "unprotect") {
         if (process.env.RABBITLOCK_SEED_HEX) throw new Error("RABBITLOCK_SEED_HEX is set, so the identity comes from the environment and there is no file to change.");
         const before = readIdentity();
@@ -340,7 +365,7 @@ async function main(argv) {
         }
         return 0;
       }
-      if (sub !== undefined) throw new Error("Usage: rabbitlock key [protect | unprotect]");
+      if (sub !== undefined) throw new Error("Usage: rabbitlock key [approval | protect | unprotect]");
       const publicKey = loadPublicKey();
       console.log(publicKey);
       if (process.stdout.isTTY) {
@@ -394,22 +419,100 @@ async function main(argv) {
       throw new Error(usage);
     }
 
+
+    case "policy": {
+      if (args.length !== 1 || args[0] !== "migrate" || separator !== -1) {
+        throw new Error("Usage: rabbitlock policy migrate [--policy PATH]");
+      }
+      console.log(migratePolicy(policyPath) ? "Migrated policy to version 2." : "Policy already uses version 2.");
+      return 0;
+    }
+
+
     case "run": {
       const quiet = takeBool(args, "--quiet");
       const sandbox = takeFlag(args, "--sandbox") ?? "auto";
       if (!SANDBOX_MODES.has(sandbox)) throw new Error("--sandbox must be auto, on or off");
+      const hasChannel = args.includes("--approval-channel");
+      const approvalChannel = takeFlag(args, "--approval-channel") ?? (hasChannel ? "" : "dialog");
+      if (!APPROVAL_CHANNELS.has(approvalChannel) || args.includes("--approval-channel")) {
+        throw new Error(`--approval-channel must be ${[...APPROVAL_CHANNELS].join("|")}`);
+      }
+      const hasTimeout = args.includes("--approval-timeout");
+      const approvalTimeout = Number(takeFlag(args, "--approval-timeout") ?? (hasTimeout ? NaN : DEFAULT_APPROVAL_TIMEOUT));
+      if (!Number.isInteger(approvalTimeout) || approvalTimeout < 1 || approvalTimeout > 3600 || args.includes("--approval-timeout")) {
+        throw new Error("--approval-timeout must be an integer from 1 to 3600 seconds");
+      }
+      if (approvalChannel === "terminal" && sandbox === "off") throw new Error("Terminal approvals require an OS sandbox.");
       const [cmd, ...cmdArgs] = passthrough.length > 0 ? passthrough : args;
       if (!cmd) throw new Error("Usage: rabbitlock run -- CMD [ARGS...]");
-      return await runBrokered(loadPolicy(policyPath), cmd, cmdArgs, { quiet, sandbox });
+      if (passthrough.length && args.length) throw new Error(`Unexpected run arguments: ${args.join(" ")}`);
+      return await runBrokered(loadPolicy(policyPath), cmd, cmdArgs, { quiet, sandbox, approvalChannel, approvalTimeout });
+    }
+
+    case "ci": {
+      const usage = "Usage: rabbitlock ci run [--policy PATH] [--receipts PATH] [--isolation user|none] [--user NAME] [--env NAME]... [--quiet] -- CMD [ARGS...]";
+      if (args.shift() !== "run" || separator === -1 || passthrough.length === 0) throw new Error(usage);
+      const envNames = [];
+      while (args.includes("--env")) {
+        const name = takeFlag(args, "--env");
+        if (!name || name.startsWith("--")) throw new Error(usage);
+        envNames.push(...name.split(",").map((n) => n.trim()).filter(Boolean));
+      }
+      const receiptsPath = takeFlag(args, "--receipts");
+      const isolation = takeFlag(args, "--isolation") ?? "user";
+      const user = takeFlag(args, "--user");
+      const quiet = takeBool(args, "--quiet");
+      if (args.length) throw new Error(`Unexpected arguments: ${args.join(" ")}\n${usage}`);
+      // CI policies name the current repository as ${GITHUB_REPOSITORY} so one file works in forks.
+      const file = findPolicy(policyPath ?? (fs.existsSync(".github/rabbitlock.yml") ? ".github/rabbitlock.yml" : undefined));
+      const text = fs.readFileSync(file, "utf8");
+      if (text.includes("${GITHUB_REPOSITORY}") && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(process.env.GITHUB_REPOSITORY ?? "")) {
+        throw new Error("The policy uses ${GITHUB_REPOSITORY}, but GITHUB_REPOSITORY is not set to owner/repo.");
+      }
+      const policy = parsePolicy(text.replaceAll("${GITHUB_REPOSITORY}", process.env.GITHUB_REPOSITORY ?? ""), file);
+      const [cmd, ...cmdArgs] = passthrough;
+      const { exitCode } = await runCiGuard(policy, cmd, cmdArgs, {
+        isolation, receiptsPath, envNames, quiet, ...(user && { user }),
+      });
+      return exitCode;
     }
 
     case "receipts": {
-      const tail = Number(takeFlag(args, "--tail") ?? 20);
       const policy = loadPolicy(policyPath);
+      if (args[0] === "export") {
+        args.shift();
+        const format = takeFlag(args, "--format");
+        if (!EXPORT_FORMATS.includes(format) || args.length || separator !== -1) {
+          throw new Error(`Usage: rabbitlock receipts export --format ${EXPORT_FORMATS.join("|")}`);
+        }
+        const data = exportReceipts(policy.receipts, format);
+        await new Promise((resolve, reject) => {
+          process.stdout.write(data, (err) => err ? reject(err) : resolve());
+        });
+        return 0;
+      }
+      if (args[0] === "verify") {
+        if (args.length !== 1 || separator !== -1) throw new Error("Usage: rabbitlock receipts verify");
+        const { signed, legacy } = verifyReceipts(policy.receipts);
+        if (signed === 0) {
+          console.log(legacy ? `Found ${legacy} unsigned legacy receipt(s).` : "No receipts to verify.");
+          return 1;
+        }
+        console.log(`Verified ${signed} signed receipt(s).`);
+        if (legacy) console.log(`The chain includes ${legacy} unsigned legacy receipt(s) as an anchored prefix.`);
+        return 0;
+      }
+      const hasTail = args.includes("--tail");
+      const tail = Number(takeFlag(args, "--tail") ?? (hasTail ? NaN : 20));
+      if (!Number.isSafeInteger(tail) || tail < 0 || args.length || separator !== -1) {
+        throw new Error("Usage: rabbitlock receipts [--tail N] | verify | export");
+      }
       for (const r of readReceipts(policy.receipts, tail)) {
         const secrets = r.secrets?.join(",") ?? "";
-        const where = r.host ? `${r.method} ${r.host}${r.path}` : r.command ?? "";
-        console.log(`${r.ts}  ${r.decision.padEnd(16)} ${secrets.padEnd(24)} ${where}${r.status ? ` -> ${r.status}` : ""}`);
+        const where = r.host ? [r.method, r.host + (r.path ?? "")].filter(Boolean).join(" ") : r.command ?? r.target ?? "";
+        const approval = r.approval ? ` [${[r.approval.channel, r.approval.actor, r.approval.result, r.approval.reason].filter(Boolean).join(", ")}]` : "";
+        console.log(`${r.ts}  ${r.decision.padEnd(16)} ${secrets.padEnd(24)} ${where}${r.status ? ` -> ${r.status}` : ""}${approval}`);
       }
       return 0;
     }

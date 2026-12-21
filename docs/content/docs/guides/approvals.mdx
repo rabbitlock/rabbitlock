@@ -1,6 +1,6 @@
 ---
 title: Human approvals
-description: Require a person to approve each use, or the first use per session, of a sensitive secret.
+description: Require a person to approve each use, or the first use per session, of a sensitive secret. On your laptop today; in CI, planned.
 ---
 
 ```yaml title="rabbitlock.agent.yaml"
@@ -12,29 +12,67 @@ secrets:
 
 | Mode | Behaviour |
 | --- | --- |
-| `never` (default) | Injected whenever the host is allowed |
+| `never` (default) | Injected whenever the policy allows the request |
 | `once` | Asked the first time in a session; "Allow for session" covers the rest of the session |
 | `every` | Asked on every request that uses the secret |
 
-## The prompt
+RabbitLock checks the host and the `requests` rules first. It asks only about requests the policy would otherwise allow. A denied request gets a `403` and never leaves the machine.
+
+Every answer is receipted as `approval_granted` or `denied_approval`, with the channel, the result, the reason and, when someone answered, who. The `injected` receipt that follows links to it with `approvalIds`. Parallel requests wait for one prompt at a time.
+
+## In CI
+
+There is no approver in CI yet. `rabbitlock ci run` denies every use of a secret with `approval: once` or `every`, and receipts it as `denied_approval` with reason `no_approver_in_ci`. Use `approval: never` and narrow `requests` rules in CI policies.
+
+Approving a specific blocked request from a PR comment or a passkey page is planned. See the [roadmap](/roadmap).
+
+## Choose a channel (laptop)
+
+```bash
+rabbitlock run --approval-channel dialog|terminal|webhook [--approval-timeout SECONDS] -- <agent>
+```
+
+Every channel denies by default. No answer within the timeout (120 seconds unless you set `--approval-timeout`, from 1 to 3600) is a deny.
+
+### Dialog (default)
 
 The agent owns your terminal, so RabbitLock asks through an operating-system dialog showing the secret name, the method and the full URL:
 
 - **macOS:** a native dialog (`osascript`)
 - **Linux:** `zenity`, if installed
 
-Choices are **Allow once**, **Allow for session** and **Deny**. These all count as a deny:
+Choices are **Allow once**, **Allow for session** (only for `approval: once`) and **Deny**. No dialog available counts as a deny. The receipt records your OS user id as the actor.
 
-- clicking Deny
-- no answer within **120 seconds**
-- no dialog available on this machine
+### Terminal
 
-A denied request gets a `403` and never leaves your machine, and a `denied_approval` receipt is written. Parallel requests share a single prompt.
+```bash
+rabbitlock run --approval-channel terminal -- ./deploy.sh
+```
 
-## Headless and CI
+For non-interactive commands. RabbitLock asks in the terminal you started it from and shows a one-time code; you type `once <code>`, `session <code>` or `deny`. The agent runs in the OS sandbox with no access to that terminal, and its output is dropped while a prompt is open, so it can't answer for you.
 
-Set `RABBITLOCK_APPROVER=allow` or `RABBITLOCK_APPROVER=deny` to answer without a dialog. In CI, `deny` makes gated secrets unusable, which is usually what you want.
+This needs an OS sandbox, so it's refused with `--sandbox off`. It doesn't work with `claude`, which uses its own sandbox; use the dialog for Claude Code.
+
+### Webhook
+
+```bash
+export RABBITLOCK_APPROVAL_WEBHOOK_URL=https://approvals.example.com/rabbitlock
+export RABBITLOCK_APPROVAL_WEBHOOK_PUBLIC_KEY='<receiver public key>'
+rabbitlock run --approval-channel webhook -- <agent>
+```
+
+RabbitLock sends a signed `POST` to your HTTPS receiver with the secret name, host, port, method, path and deadline, never a value, placeholder, header or body. The receiver shows it to an operator and returns a signed decision with the operator's id. A missing, late, unsigned or malformed answer is a deny.
+
+- `rabbitlock key approval` prints the key the receiver uses to verify RabbitLock's requests.
+- `RABBITLOCK_APPROVAL_WEBHOOK_PUBLIC_KEY` is the receiver's Ed25519 public key.
+- The URL must be HTTPS without credentials, query or fragment (plain HTTP is allowed only on loopback). Redirects are refused.
+
+The request and response formats, and how to sign them: [`docs/design/webhook-approvals.md`](https://github.com/rabbitlock/rabbitlock/blob/main/docs/design/webhook-approvals.md).
+
+## Headless override
+
+On a laptop, `RABBITLOCK_APPROVER=allow` or `RABBITLOCK_APPROVER=deny` answers dialog and terminal prompts without asking. Receipts record the actor as `environment`. It doesn't apply to the webhook channel or to `ci run`.
 
 <Callout type="warn">
-The approval logic (once, every, deny and timeout) is covered by automated tests with a stubbed approver. The OS dialogs themselves have not been exercised by an automated end-to-end test yet.
+The approval logic, the terminal channel and the webhook channel are covered by automated tests. The OS dialogs themselves are not exercised by an automated end-to-end test yet.
 </Callout>

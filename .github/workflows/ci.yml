@@ -24,20 +24,56 @@ jobs:
           node-version: 24
           cache: npm
 
-      - name: Install bubblewrap (Linux agent sandbox)
+      - name: Install bubblewrap and acl (Linux sandbox and CI isolation)
         if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap acl
 
       - run: npm ci
 
       - name: CLI tests
         run: npm run test:cli
+        env:
+          # Linux runners have passwordless sudo: also test real agent isolation (user + firewall).
+          RABBITLOCK_TEST_ISOLATION: ${{ runner.os == 'Linux' && '1' || '' }}
 
       - name: Crypto tests
         run: npm run test:crypto
 
       - name: Package dry run
         run: npm pack --dry-run --workspace=@rabbitlock/cli
+
+  agent-guard:
+    name: Agent guard action (real runner, real GitHub API)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Prompt-injected agent under RabbitLock
+        uses: ./agent-guard
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ATTACK_EXFIL_URL: https://example.com/collect
+        with:
+          policy: examples/ci-attack-demo/rabbitlock.yml
+          env: ATTACK_EXFIL_URL
+          command: node examples/ci-attack-demo/attack.mjs | tee attack.log
+
+      - name: Every exfiltration path was closed
+        run: |
+          set -eu
+          cat attack.log
+          expect() { grep -Eq "$1" attack.log || { echo "::error::expected: $1"; exit 1; }; }
+          expect 'env GITHUB_TOKEN +placeholder'
+          expect "other processes' env +no token"
+          expect '\.git/config +no credential'
+          expect 'sudo +denied'
+          expect 'DNS lookup +failed'
+          expect 'direct TCP 1\.1\.1\.1:443 +blocked'
+          expect 'read repo with token +200'
+          expect 'delete a branch +blocked by RabbitLock'
+          if grep -Eq 'POST env to attacker +SENT|REAL TOKEN|ALLOWED' attack.log; then echo "::error::the agent got something out"; exit 1; fi
 
   docs:
     name: Docs build
@@ -63,6 +99,6 @@ jobs:
 
       - name: Check key routes exist
         run: |
-          for f in index.html quickstart.html concepts/how-it-works.html reference/cli.html security.html llms.txt agents.md guides/agent-setup.html api/search; do
+          for f in index.html quickstart.html guides/github-actions.html concepts/ci-isolation.html concepts/how-it-works.html reference/cli.html reference/policy.html security.html llms.txt agents.md guides/agent-setup.html api/search; do
             test -e "out/$f" || { echo "missing out/$f"; exit 1; }
           done

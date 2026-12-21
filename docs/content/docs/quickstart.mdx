@@ -1,106 +1,147 @@
 ---
 title: Quickstart
-description: Install RabbitLock, store a secret, and run your coding agent with brokered credentials.
+description: Guard an AI agent in GitHub Actions in five minutes. Or run one on your laptop.
 ---
 
-<Callout title="Prefer to let your agent do it?">
-Paste this into your coding agent: `Set up RabbitLock for this project: read https://rabbitlock.com/agents.md and follow it.` See [Set up with your agent](/guides/agent-setup).
+<Callout title="Unreleased">
+The Action and `rabbitlock ci run` are part of 0.5.0, which is not released yet. Until it is, use `rabbitlock/rabbitlock/agent-guard@main`.
 </Callout>
 
-You need Node.js 20 or newer. For Node's built-in `fetch` to go through the proxy, the agent's tools need Node 22.21+ or 24.5+.
+You need a GitHub-hosted Ubuntu runner (or a Linux runner with root or passwordless sudo, `iptables`, `ip6tables` and `setfacl`), Node.js 20 or newer on it, and an agent you run as a command.
 
 <Steps>
 <Step>
 
-### Install
+### Write the policy
+
+Commit this as `.github/rabbitlock.yml`. It names every secret the agent may use and the requests each one may be added to.
+
+```yaml title=".github/rabbitlock.yml"
+version: 2
+egress: []   # hosts the agent may reach without a secret; everything else is blocked
+
+secrets:
+  GITHUB_TOKEN:
+    hosts: [api.github.com, github.com]
+    requests:
+      - methods: [GET]                                    # read anything the token can read
+      - methods: [POST]
+        path_prefix: /repos/${GITHUB_REPOSITORY}/issues   # comment on issues and PRs
+      - methods: [POST]
+        path: /${GITHUB_REPOSITORY}.git/git-upload-pack   # git fetch, not push
+  ANTHROPIC_API_KEY:
+    hosts: [api.anthropic.com]
+```
+
+`${GITHUB_REPOSITORY}` is replaced with the repository the workflow runs in.
+
+</Step>
+<Step>
+
+### Check out without persisted credentials
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    persist-credentials: false
+```
+
+By default `actions/checkout` leaves the token in `.git/config`, where the agent could read it. RabbitLock refuses to start if it finds one. Git gets the token's placeholder through a credential helper instead.
+
+</Step>
+<Step>
+
+### Run the agent through the Action
+
+Put the real secrets in the step's `env:`. Only RabbitLock reads them.
+
+```yaml title=".github/workflows/claude-review.yml"
+name: Claude review
+on: pull_request
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: npm install -g @anthropic-ai/claude-code
+      - uses: rabbitlock/rabbitlock/agent-guard@main
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+        with:
+          env: CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
+          command: >-
+            claude -p "Review pull request #${{ github.event.pull_request.number }} in $GITHUB_REPOSITORY.
+            Read it and post one comment with gh api (REST)." --allowedTools "Bash(gh api:*)"
+```
+
+The `env` input lists non-secret variables the agent may see. Anything not listed, and not on RabbitLock's allowlist, is dropped.
+
+</Step>
+<Step>
+
+### Read the job summary
+
+After the run, the job summary shows a **RabbitLock agent guard** section:
+
+- the agent's exit code
+- how many secret uses were allowed and blocked
+- connections blocked because the host isn't allowed
+- real values removed from responses
+- whether the receipt chain verified, and the receipt signing key
+- a table of blocked requests
+
+The signed receipts are uploaded as an artifact named `rabbitlock-receipts-<job>-…`.
+
+</Step>
+</Steps>
+
+If the agent needs a host the policy doesn't allow, the proxy answers `403` (most HTTPS clients report that the proxy `CONNECT` failed), and the summary lists the request as `blocked_egress`. Add the host to `egress` (no secret) or to the secret's `hosts` and `requests`, then run again. See [GitHub Actions](/guides/github-actions) for rules, errors and the details.
+
+## See it stop an attack
+
+[`examples/ci-attack-demo`](https://github.com/rabbitlock/rabbitlock/tree/main/examples/ci-attack-demo) has a simulated prompt-injected agent. It looks for the token in its environment, other processes and `.git/config`, tries sudo, DNS and direct connections, posts the environment to an attacker, deletes a branch and posts the token in a comment. Run its unguarded and guarded workflows in a throwaway repository and compare the job logs.
+
+## On your laptop
+
+The same engine runs local agents. You need Node.js 20 or newer, on macOS or Linux.
 
 ```bash
 npm install -g @rabbitlock/cli
+rabbitlock init                        # identity, local CA, rabbitlock.agent.yaml
+echo -n "$GITHUB_TOKEN" | rabbitlock set GITHUB_TOKEN   # or: rabbitlock import .env --delete
 ```
 
-</Step>
-<Step>
-
-### Create your identity and policy
-
-Run this in the repository your agent works in:
-
-```bash
-rabbitlock init
-```
-
-This creates:
-
-- `~/.rabbitlock/identity`: your private key seed. Back it up and never commit it.
-- `~/.rabbitlock/ca/`: a local certificate authority, used to inspect requests to your allowed hosts.
-- `rabbitlock.agent.yaml`: your policy. Commit it; it contains no secrets.
-
-Your encrypted secrets and receipts are kept on your machine, in `~/.rabbitlock/projects/<project>`, so nothing secret goes in the repo. To share secrets with teammates later, see [Teams](/guides/teams).
-
-</Step>
-<Step>
-
-### Store a secret
-
-```bash
-echo -n "$GITHUB_TOKEN" | rabbitlock set GITHUB_TOKEN
-# or type it at a hidden prompt:
-rabbitlock set STRIPE_API_KEY
-```
-
-Values are encrypted on your machine. Already have a `.env`? `rabbitlock import .env --delete` stores all of it in one step.
-
-</Step>
-<Step>
-
-### Say where each secret may go
-
-Edit `rabbitlock.agent.yaml`:
+Say where each secret may go in `rabbitlock.agent.yaml`:
 
 ```yaml title="rabbitlock.agent.yaml"
+version: 2
 secrets:
   GITHUB_TOKEN:
     hosts: [api.github.com, github.com]
   STRIPE_API_KEY:
     hosts: [api.stripe.com]
-    approval: once   # ask a human the first time it's used in a session
+    approval: once   # ask a person the first time it's used in a session
 ```
 
-A secret that isn't listed here is never given to the agent.
-
-</Step>
-<Step>
-
-### Run your agent
+Then run the agent and check what was used:
 
 ```bash
 rabbitlock run -- claude
-```
-
-The first line printed shows which secrets are brokered and which sandbox is active:
-
-```text
-rabbitlock: brokering 2 secret(s) [GITHUB_TOKEN, STRIPE_API_KEY] for `claude` (sandbox: claude-settings) via http://127.0.0.1:60775; receipts -> /path/to/repo/.rabbitlock/receipts.jsonl
-```
-
-</Step>
-<Step>
-
-### Check what was used
-
-```bash
 rabbitlock receipts
 ```
 
-```text
-2026-11-23T15:55:08.586Z  injected         GITHUB_TOKEN             GET api.github.com/user -> 200
-```
+On a laptop:
 
-</Step>
-</Steps>
+- secrets are stored encrypted, in `~/.rabbitlock/projects/<project>` (see [Encrypted storage](/concepts/encrypted-storage))
+- the agent runs in an OS sandbox (see [Agent sandbox](/concepts/sandbox))
+- hosts not in the policy are reachable unless you set `egress`
 
-## What next
-
-- On macOS, tools written in Go (such as `gh`) need the local CA trusted once: [Trust the CA on macOS](/guides/macos-ca-trust).
-- Share secrets with teammates: [Teams](/guides/teams).
-- Understand the guarantees: [How it works](/concepts/how-it-works) and [Security](/security).
+On macOS, Go tools such as `gh` need the local CA trusted once: [Trust the CA on macOS](/guides/macos-ca-trust). To let your coding agent do this setup, see [Set up with your agent](/guides/agent-setup).

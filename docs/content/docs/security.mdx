@@ -3,42 +3,62 @@ title: Security
 description: The threat model. What is protected, what is up to you, and what is not covered.
 ---
 
-RabbitLock is designed against one adversary first: **a coding agent that has been prompt-injected and can run any command as you**. Secondary threats are passive leaks: transcripts, logs, shell history, crash reports and model-provider retention.
+RabbitLock is designed against one adversary first: **an AI agent that has been prompt-injected and can run any command**. In CI, the injection can come from anyone who can open a PR or an issue. Secondary threats are passive leaks: logs, transcripts, job output, and model-provider retention.
 
-## Threat model
+## Threat model in CI (`rabbitlock ci run`)
+
+| Threat | Status | How |
+| --- | --- | --- |
+| The agent reads the token from its environment, or prints or logs it | **Protected** | It holds only a per-run placeholder; its environment is built from an allowlist |
+| The agent reads the token from other processes (`/proc/*/environ`) | **Protected** | It runs as a separate user, `rabbitlock-agent` |
+| The agent reads a credential persisted by `actions/checkout` | **Protected** | `ci run` refuses to start until checkout uses `persist-credentials: false` |
+| The agent reads a secret written into the workspace | **Protected** | `ci run` scans the workspace and refuses to start ([bounds](/reference/limits#in-ci-rabbitlock-ci-run)) |
+| The agent uses sudo to change the firewall or read the runner's files | **Protected** | The agent user has no sudo, and may not be in a privileged group |
+| The agent sends the token to an attacker's server | **Protected** | Real values go only to the secret's allowed hosts; other hosts are blocked (`blocked_egress`) |
+| The agent bypasses the proxy: direct TCP, DNS, IPv6 | **Protected** | iptables rejects every connection from the agent user except to the proxy port on loopback |
+| The agent posts the token through an allowed host (a PR comment) | **Protected** | Placeholders are swapped only in headers by default, so the comment contains the placeholder |
+| The agent uses the token for a request the job doesn't need (delete a branch, push) | **Protected, if your rules say so** | Per-secret `requests` rules on method and path; `403` otherwise |
+| An allowed API echoes the token back to the agent | **Protected** | Response scrubbing replaces real values with placeholders (uncompressed responses) |
+| The agent reads runner tokens (`ACTIONS_*`) or writes `GITHUB_ENV` / `GITHUB_PATH` to affect later steps | **Protected** | Never passed to the agent; `RUNNER_TEMP` is denied to it |
+| The agent rewrites the receipts | **Protected** | They're in a directory the agent user can't open, hash-chained and signed |
+| Files outside the workspace that are world-readable | **Your part** | Don't write secrets to disk before the guard step |
+| Tokens broader than the job needs | **Your part** | Narrow `permissions:` and `requests` rules |
+| The agent misuses a request the policy allows | **Not covered** | RabbitLock decides which requests get a secret, not what they do |
+| HTTP/2 or WebSocket traffic to a secret's host | **Not covered yet** | Not intercepted; the client fails rather than receiving a secret |
+
+## Threat model on your laptop (`rabbitlock run`)
 
 | Threat | Status | How |
 | --- | --- | --- |
 | The agent prints, logs or pastes the token into its context | **Protected** | It only ever has a per-session placeholder |
 | A prompt injection makes the agent send the token to an attacker | **Protected** | Real values go only to that secret's allowed hosts; elsewhere the request gets the placeholder or a `403` |
 | The token is sent over unencrypted HTTP | **Protected** | Never injected over cleartext |
-| A spoofed `Host` header redirects an allowed secret | **Protected** | Policy and delivery use the `CONNECT` target |
-| The token is placed in a request body | **Protected** | JSON, form and text bodies up to 1 MiB get the same host checks; others carry only the placeholder |
+| A spoofed `Host` header redirects an allowed secret | **Protected** | Policy and delivery use the `CONNECT` target; version 2 policies also require the `Host` header to match |
 | The agent reads your key file or the CA key | **Protected** | [Agent sandbox](/concepts/sandbox); not with `--sandbox off` or where no sandbox is available (RabbitLock warns) |
-| The agent edits the policy or forges receipts | **Protected** | Read-only inside the sandbox |
+| The agent edits the policy or forges receipts | **Protected** | Read-only inside the sandbox; receipts are also signed and chained |
 | The agent reads the broker's environment (`RABBITLOCK_SEED_HEX`, `RABBITLOCK_PASSPHRASE`) | **Protected** | The sandbox hides other processes when key material comes from the environment |
-| Another program running as you copies `~/.rabbitlock` (identity or CA key) | **Protected, if you opt in** | `rabbitlock key protect` encrypts the identity with a passphrase, and the CA key is encrypted under the identity. Without a passphrase, file permissions don't stop programs running as you |
+| Another program running as you copies `~/.rabbitlock` (identity or CA key) | **Protected, if you opt in** | `rabbitlock key protect` encrypts the identity with a passphrase, and the CA key is encrypted under the identity |
 | A sensitive key is used without anyone knowing | **Protected** | `approval` per secret; every use is receipted |
 | The encrypted secrets file is tampered with | **Protected** | Integrity is checked on every read; the run stops |
+| A tool ignores the proxy settings | **Not covered** | No firewall on a laptop. It can reach other hosts, but only with placeholders |
 | The machine has no usable sandbox | **Your part** | Install `bubblewrap` on Linux; use `--sandbox on` to refuse |
-| Tokens are broader than the job needs | **Your part** | Use narrowly scoped tokens |
-| The agent misuses a token on an allowed host | **Not covered** | RabbitLock controls where a token goes, not what it does there |
-| An allowed API echoes the token in its response | **Not covered yet** | Response scrubbing is planned |
 
-Every **Protected** row is covered by automated tests in [`packages/cli/test`](https://github.com/rabbitlock/rabbitlock/tree/main/packages/cli/test). They run on macOS and Linux in CI.
+The **Protected** rows are covered by automated tests in [`packages/cli/test`](https://github.com/rabbitlock/rabbitlock/tree/main/packages/cli/test). The CI rows are also checked end to end by [`examples/ci-attack-demo/attack.mjs`](https://github.com/rabbitlock/rabbitlock/tree/main/examples/ci-attack-demo), a simulated prompt-injected agent run under the Action on a GitHub-hosted runner, and in a Linux container by `scripts/test-ci-isolation.sh`.
 
-## Keys on your machine
+## Keys
 
-| File | Sensitivity |
-| --- | --- |
-| `~/.rabbitlock/identity` | Decrypts your secrets. Owner-only; denied to the agent; optionally passphrase-encrypted (`rabbitlock key protect`). |
-| `~/.rabbitlock/projects/*/secrets.sops.json`, receipts | Encrypted secrets, and records of use without values. Owner-only. |
-| `~/.rabbitlock/ca/rabbitlock-ca.key` | Can impersonate websites to programs that trust the CA. Encrypted with a key derived from your identity, so it has the same protection as your identity; owner-only; denied to the agent. |
-| `~/.rabbitlock/ca/rabbitlock-ca.pem`, `bundle.pem` | Public; tools read them to verify TLS. |
+| Where | File | Sensitivity |
+| --- | --- | --- |
+| CI | private directory under `RUNNER_TEMP` | The run's CA key, receipt signing state. Created per run, mode `0700`, denied to the agent user |
+| CI | the step's environment | The real secrets. Read only by `ci run`; never passed to the agent |
+| Laptop | `~/.rabbitlock/identity` | Decrypts your secrets. Owner-only; denied to the agent; optionally passphrase-encrypted (`rabbitlock key protect`) |
+| Laptop | `~/.rabbitlock/projects/*/secrets.sops.json`, receipts | Encrypted secrets, and records of use without values. Owner-only |
+| Laptop | `~/.rabbitlock/ca/rabbitlock-ca.key` | Can impersonate websites to programs that trust the CA. Encrypted under your identity; owner-only; denied to the agent |
+| Both | CA certificate and bundle | Public; tools read them to verify TLS |
 
-## What leaves your machine
+## What leaves your machine or runner
 
-The CLI sends **no telemetry** and nothing to RabbitLock. Its only outbound traffic is your agent's own requests, forwarded to their destinations.
+The CLI and the Action send **no telemetry** and nothing to RabbitLock. Their only outbound traffic is the agent's own requests, forwarded to their destinations, and (on a laptop, if you choose the webhook channel) approval requests to your own receiver. The Action also installs its dependencies from the npm registry and uploads the receipts as a workflow artifact.
 
 ## Reporting a vulnerability
 

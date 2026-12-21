@@ -6,7 +6,7 @@ const SOURCE = new URL("../docs/public/agents.md", import.meta.url);
 const SKILL = new URL("../plugins/rabbitlock/skills/setup/SKILL.md", import.meta.url);
 const FRONTMATTER = `---
 name: setup
-description: Set up RabbitLock so this coding agent can use the project's API keys without ever seeing them. Use when the user asks to install or set up RabbitLock, to protect API keys, tokens or .env secrets from the agent, or to create an account or service with a password the agent must not see.
+description: Set up RabbitLock so AI agents can use the project's secrets without being able to steal them, in GitHub Actions or on this machine. Use when the user asks to install or set up RabbitLock, to protect GITHUB_TOKEN or API keys from an AI agent in a GitHub Actions workflow, to protect API keys, tokens or .env secrets from this coding agent, or to create an account or service with a password the agent must not see.
 ---
 
 `;

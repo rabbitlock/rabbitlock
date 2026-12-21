@@ -1,9 +1,39 @@
 ---
 title: Other agents and tools
-description: Codex, Cursor, Aider, MCP servers and plain shell sessions.
+description: Codex, Aider, MCP servers and plain shell sessions, in CI and on your laptop.
 ---
 
-RabbitLock works with any process that honours standard proxy and certificate settings. Wrap the agent, or a shell you hand to it:
+RabbitLock works with any process that honours standard proxy and certificate settings.
+
+## In CI
+
+The Action runs any command: put it in `command` and list the agent's API key in the policy, with the provider's API host.
+
+```yaml
+- uses: rabbitlock/rabbitlock/agent-guard@main
+  env:
+    OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+    GITHUB_TOKEN: ${{ github.token }}
+  with:
+    command: codex exec "Summarize the failing tests"   # an example; not yet verified under the Action
+```
+
+```yaml title=".github/rabbitlock.yml"
+version: 2
+secrets:
+  OPENAI_API_KEY:
+    hosts: [api.openai.com]
+  GITHUB_TOKEN:
+    hosts: [api.github.com, github.com]
+    requests:
+      - methods: [GET]
+```
+
+In CI the firewall blocks a tool that ignores the proxy settings, so it fails instead of leaking. An agent that needs other hosts (telemetry, update checks, a model provider you didn't list) gets `blocked_egress` until you add them to `egress`. The job summary lists them. Only the simulated agent in `examples/ci-attack-demo` has been run under the Action so far. Policy templates for the main agents are on the [roadmap](/roadmap).
+
+## On your laptop
+
+Wrap the agent, or a shell you hand to it:
 
 ```bash
 rabbitlock run -- aider
@@ -16,7 +46,7 @@ Child processes inherit the environment, so MCP servers and tools launched by th
 End-to-end tests cover curl, git over HTTPS and Node `fetch`, and Claude Code was verified live. Other agents should work wherever their tools honour the proxy settings, but they haven't been tested yet. Please [report what breaks](https://github.com/rabbitlock/rabbitlock/issues).
 </Callout>
 
-## How the agent is isolated
+### How the agent is isolated
 
 For anything other than `claude`, RabbitLock wraps the command in an OS sandbox:
 
@@ -28,14 +58,14 @@ For anything other than `claude`, RabbitLock wraps the command in an OS sandbox:
 
 If the sandbox can't be applied, RabbitLock prints a warning and runs unsandboxed. Use `--sandbox on` to make that an error instead. See [Agent sandbox](/concepts/sandbox).
 
-### Agents with their own sandbox
+#### Agents with their own sandbox
 
 macOS can't nest one Seatbelt sandbox inside another. Agents that sandbox their own commands with Seatbelt (Codex CLI does on macOS) will have those commands fail inside RabbitLock's sandbox. Only Claude Code is handled automatically today, by configuring its own sandbox instead of wrapping it. For other self-sandboxing agents:
 
 1. Run with `rabbitlock run --sandbox off -- <agent>`.
 2. Configure the agent's own sandbox to deny reads of `~/.rabbitlock/identity` and `~/.rabbitlock/ca/rabbitlock-ca.key`, and writes to `~/.rabbitlock` and `rabbitlock.agent.yaml` (plus `secrets.sops.json` in team mode, and `.rabbitlock/` for policies from before 0.4).
 
-## Tool compatibility
+### Tool compatibility
 
 | Tool | Works | Notes |
 | --- | --- | --- |

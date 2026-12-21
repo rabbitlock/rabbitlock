@@ -1,0 +1,75 @@
+name: RabbitLock agent guard
+description: Run an AI agent in CI with secrets it can use but can't steal.
+author: RabbitLock
+branding:
+  icon: lock
+  color: purple
+
+inputs:
+  command:
+    description: Shell command that runs the agent, for example `claude -p "Review this PR"`.
+    required: true
+  policy:
+    description: Policy file saying which hosts, methods and paths each secret may be used for.
+    default: .github/rabbitlock.yml
+  env:
+    description: Names of extra non-secret environment variables to pass to the agent (comma or newline separated).
+    default: ""
+  isolation:
+    description: "`user` (default): run the agent as an unprivileged user whose network only reaches RabbitLock. `none`: testing only."
+    default: user
+  upload-receipts:
+    description: Upload the signed receipts as a workflow artifact.
+    default: "true"
+
+outputs:
+  exit-code:
+    description: The agent's exit code.
+    value: ${{ steps.guard.outputs.exit-code }}
+  receipts:
+    description: Path of the signed receipt log on the runner.
+    value: ${{ steps.guard.outputs.receipts }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install RabbitLock
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "$RUNNER_OS" != "Linux" ]; then echo "::error::RabbitLock agent guard runs on Linux runners."; exit 1; fi
+        node -e 'if (+process.versions.node.split(".")[0] < 20) { console.error("::error::Node 20 or later is required."); process.exit(1) }'
+        if ! command -v setfacl >/dev/null; then sudo apt-get install -y -qq acl >/dev/null; fi
+        cd "$GITHUB_ACTION_PATH/.."
+        # Composite steps inherit the caller's env, which holds the secrets: install without it.
+        env -i PATH="$PATH" HOME="$HOME" npm ci --omit=dev --ignore-scripts --no-audit --no-fund --loglevel=error
+
+    - name: Run the agent under RabbitLock
+      id: guard
+      shell: bash
+      env:
+        RL_COMMAND: ${{ inputs.command }}
+        RL_POLICY: ${{ inputs.policy }}
+        RL_ENV: ${{ inputs.env }}
+        RL_ISOLATION: ${{ inputs.isolation }}
+      run: |
+        set -uo pipefail
+        dir="$(mktemp -d "$RUNNER_TEMP/rabbitlock-receipts-XXXXXX")"
+        echo "receipts=$dir/receipts.jsonl" >> "$GITHUB_OUTPUT"
+        echo "artifact=rabbitlock-receipts-$GITHUB_JOB-$GITHUB_RUN_ATTEMPT-${dir##*-}" >> "$GITHUB_OUTPUT"
+        env_args=()
+        for name in $(printf '%s' "$RL_ENV" | tr ',\n' '  '); do env_args+=(--env "$name"); done
+        node "$GITHUB_ACTION_PATH/../packages/cli/bin/rabbitlock.mjs" ci run \
+          --policy "$RL_POLICY" --isolation "$RL_ISOLATION" --receipts "$dir/receipts.jsonl" "${env_args[@]}" \
+          -- bash -c "$RL_COMMAND"
+        code=$?
+        echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+        exit $code
+
+    - name: Upload receipts
+      if: always() && inputs.upload-receipts == 'true' && steps.guard.outputs.receipts != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ steps.guard.outputs.artifact }}
+        path: ${{ steps.guard.outputs.receipts }}
+        if-no-files-found: ignore

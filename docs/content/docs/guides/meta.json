@@ -1,1 +1,1 @@
-{ "pages": ["agent-setup", "claude-code", "other-agents", "approvals", "provisioning", "teams", "macos-ca-trust"] }
+{ "pages": ["github-actions", "claude-code", "other-agents", "agent-setup", "approvals", "provisioning", "teams", "macos-ca-trust"] }

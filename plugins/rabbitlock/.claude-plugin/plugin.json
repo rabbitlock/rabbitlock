@@ -1,7 +1,7 @@
 {
   "name": "rabbitlock",
-  "version": "0.2.1",
-  "description": "Set up RabbitLock in a project: install the CLI, propose a credential policy, and hand secret entry to the user.",
+  "version": "0.3.0",
+  "description": "Set up RabbitLock in a project: guard AI agents in GitHub Actions or on this machine, propose the policy, and leave secret values to the user.",
   "author": {
     "name": "Rabbitlock Inc.",
     "url": "https://rabbitlock.com"
