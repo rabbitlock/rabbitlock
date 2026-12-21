@@ -1,69 +1,52 @@
 # Policy v2 design
 
-Policies without a version remain version 1. Migration adds `version: 2` while preserving the YAML document and its host, approval, storage, and recipient settings. New projects use version 2.
+Policies without a version remain version 1. Migration (`rabbitlock policy migrate`) adds `version: 2` while preserving the YAML document, its comments, and its host, approval, storage, and recipient settings. New projects use version 2. User documentation: `docs/content/docs/reference/policy.mdx`.
 
-Every secret has a non-empty host allowlist and an approval mode. Its optional `requests` list further restricts which HTTPS requests may use it. An entry can specify methods, an exact path, or a path prefix. Entries are ORed. Conditions within an entry are ANDed. A path prefix matches at a slash boundary. Paths exclude the query string. Path-scoped requests use an unambiguous subset of HTTP paths and retain their path through substitution.
+## Request rules
 
-A secret can override `hosts`, `approval`, and `requests` under `targets.<name>`, or set `enabled: false` to omit it from that target. Each specified property replaces the inherited property. An empty override `requests` list explicitly clears the inherited restriction. The proxy uses the base policy.
+Every secret has a non-empty host allowlist and an approval mode. In version 2, its optional `requests` list further restricts which HTTPS requests may use it. An entry can specify methods, an exact path, or a path prefix. Entries are ORed. Conditions within an entry are ANDed. A path prefix matches at a slash boundary. Paths exclude the query string.
 
-Each adapter owns a generated, per-policy configuration beneath RabbitLock's local home. `plan` shows changes, `apply` writes configuration atomically, and `check` reports drift. Native launch requires the current configuration and isolates it from project settings. Native adapters must reject restrictions they cannot enforce. A native launch receipt records configuration and process outcomes. The RabbitLock proxy provides per-use approvals and request receipts.
-
-## Local targets
-
-Both adapters use exact host names and expose placeholders as `RL_NATIVE_<NAME>` inside the sandbox. Both require the policy to resolve to `approval: never` for each included secret.
-
-| Target | Pinned client | Launch | Enforcement |
-| --- | --- | --- | --- |
-| `claude-code` | 2.1.331 | Non-interactive Claude Code with Bash and customizations disabled | Host-scoped masking, strict network allowlist |
-| `codex` | 0.171.0 | Command inside `codex sandbox` with an isolated configuration | One Bearer credential per host over HTTPS on port 443, with an optional method allowlist |
-
-The native client process receives the real credential. Its sandboxed commands use the placeholder. Provider-managed settings and the installed clients are trusted. An upstream response can reveal an echoed credential.
+Path-scoped rules use an unambiguous subset of HTTP paths: absolute, unencoded, only `[A-Za-z0-9_~.-]` segments, no dot or empty segments. A request whose path is outside that subset never matches a path rule. A request whose path contains any placeholder is blocked for a path-scoped secret, so a placeholder can't be used to construct a path that matches after substitution. Version 2 also requires the `Host` header to be the single, well-formed authority of the CONNECT tunnel, and the request target to be in origin form.
 
 ```yaml
 version: 2
 secrets:
-  API_KEY:
-    hosts: [api.example.com]
-    approval: once
+  GITHUB_TOKEN:
+    hosts: [api.github.com, github.com]
     requests:
-      - { methods: [GET], path_prefix: /v1/orders }
-    targets:
-      claude-code:
-        approval: never
-        requests: []
-      codex:
-        approval: never
-        requests:
-          - { methods: [GET] }
+      - methods: [GET]
+      - { methods: [POST], path_prefix: /repos/o/r/issues }
+      - { methods: [POST], path: /o/r.git/git-upload-pack }
 ```
 
-These overrides deliberately grant both adapters broader credential use than the base policy. Keep the base rule for the proxy when per-use approval and path constraints are required.
+## Injection locations (`inject`)
 
-```sh
-rabbitlock plan --target codex
-rabbitlock apply --target codex
-rabbitlock check
-rabbitlock run --target codex -- sh -c 'curl -fsS -H "Authorization: Bearer $RL_NATIVE_API_KEY" https://api.example.com/v1/orders'
-```
+Each secret lists where its placeholder may be replaced with the real value: `header`, `url`, `body`. The default is `[header]`. Header substitution includes the decoded credential of `Authorization: Basic`, which is how git sends tokens over HTTPS. URL substitution percent-encodes the value. Body substitution applies to JSON (`application/json`, `*+json`), form, and `text/*` bodies of at most 1 MiB without a content encoding, and escapes the value for the format.
 
-Use `rabbitlock run --target claude-code -- "PROMPT"` after applying the Claude Code configuration. Running `check` without a target checks all previously applied local configurations for this policy. `check` exits with status 1 on drift. The `plan` output omits the prior contents of changed lines because a local edit may have added sensitive data.
+The proxy detects placeholders in all three locations. Every detected secret is checked against hosts, request rules and approval, whether or not it will be substituted. Only secrets whose `inject` allows the location are substituted there. Others are forwarded as placeholders and listed as `passthrough` on the `injected` receipt.
 
-## Claude Managed Agents
+Rationale: before 0.5.0 all three locations were substituted for every secret. An agent that can write to an allowed host (a PR comment through api.github.com, an issue, a log) could then publish the real value by sending its placeholder in a body. Headers are where credentials normally travel and are rarely echoed into stored content, so they are the only default. Flows that need a credential in a body or URL (account provisioning, APIs that take keys in a query string) opt in per secret.
 
-For a policy with a stable `project` ID, use Anthropic Console access in `ANTHROPIC_API_KEY` and supply an existing vault ID in the same workspace.
+## Egress (`egress`)
 
-```sh
-rabbitlock plan --target claude-managed-agents --vault "$VAULT_ID"
-rabbitlock apply --target claude-managed-agents --vault "$VAULT_ID"
-rabbitlock check --target claude-managed-agents --vault "$VAULT_ID"
-```
+A top-level list of host patterns that non-secret traffic may reach, with the same syntax as `hosts`. The secrets' hosts are always reachable. Traffic to an `egress` host is tunneled without TLS interception; it can carry only placeholders.
 
-The adapter creates environment-variable credentials keyed by the policy secret name. It limits substitution to request headers and the policy's hosts. It requires `approval: never` and host-only rules for the secrets included in this target. `plan` and `check` read credential metadata. `apply` sends local credential values to Anthropic when creating credentials or when invoked with `--rotate NAME`. Existing host rules update in place. RabbitLock manages entries tagged with its project ID. If the policy drops an entry, `apply --prune` archives it and Anthropic purges its stored value. Drift checks compare scope and ownership. Credential values are write-only, so checking their equality requires exercising the stored credential. [Vault lifecycle and session behavior](https://platform.claude.com/docs/en/managed-agents/vaults)
+| `egress` | `ci run` | `run` |
+| --- | --- | --- |
+| unset (`null`) | `[]`: only the secrets' hosts | any host |
+| `[]` | only the secrets' hosts | only the secrets' hosts |
+| list | the secrets' hosts and the list | the secrets' hosts and the list |
 
-Managed Agents has a separate environment egress policy. To prevent connections to an unlisted host, configure the session environment with a limited network policy. The vault controls which hosts receive the real credential. [Managed Agents environments](https://platform.claude.com/docs/en/managed-agents/environments)
+A denied connection gets a 403 (for CONNECT, a 403 tunnel response) and a `blocked_egress` receipt. On a laptop, `egress` constrains proxied traffic only; there is no firewall. In `ci run`, the firewall makes the proxy the only way out, so `egress` is a boundary.
 
-The adapter is verified against a mock vault. The opt-in integration test creates a random dummy credential in a disposable vault, changes its host list in place, verifies the stored scope, and archives the dummy credential. Session acceptance also needs a running session with the vault attached to verify that approved hosts receive the credential and disallowed hosts are blocked by egress. The API reference lists `networking` as an update field. [Credential update API](https://platform.claude.com/docs/en/api/http/beta/vaults/credentials/update)
+## `${GITHUB_REPOSITORY}`
 
-```sh
-RABBITLOCK_LIVE_MANAGED_VAULT="$VAULT_ID" node --test --test-name-pattern='^live Anthropic vault' packages/cli/test/claude-managed-agents.test.mjs
-```
+`ci run` replaces the literal `${GITHUB_REPOSITORY}` in the policy text before parsing. It refuses to run if the policy uses it and `GITHUB_REPOSITORY` is not `owner/repo` (`[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+`), so the substituted text can't introduce YAML structure or path segments that fail validation in surprising ways. Other commands don't expand it.
+
+## Validation
+
+Unknown fields at any level, malformed hosts, methods, paths or `inject` values, an empty `requests` list, and `requests` in a version 1 policy are errors. A typo must never widen or silently drop a restriction.
+
+## Removed
+
+Per-target overrides (`targets.<name>`), the native adapters (`plan`, `apply`, `check`, `run --target`) for Claude Code, Codex and Claude Managed Agents were removed in 0.5.0 before release. They configured vendors' experimental or beta credential features and produced only configuration receipts. The code is in tag `snapshot-pre-ci-pivot`.

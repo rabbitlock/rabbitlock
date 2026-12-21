@@ -1,41 +1,56 @@
 ---
 title: Compatibility
-description: Platforms, agents, tools and protocols.
+description: Runners, platforms, agents, tools and protocols.
 ---
 
-## Platforms
+Node.js 20 or newer is required everywhere.
+
+## CI runners (`rabbitlock ci run`, the Action)
+
+| Runner | Status |
+| --- | --- |
+| GitHub-hosted `ubuntu-latest` | Supported; RabbitLock's own CI runs the attack demo on it |
+| Self-hosted Linux with root or passwordless sudo, `iptables`, `ip6tables`, `setfacl`, `useradd` | Should work; untested |
+| Containers without `NET_ADMIN` | Not supported: the firewall rules can't be added |
+| macOS and Windows runners | Not supported |
+| Other CI systems on Linux | `rabbitlock ci run` doesn't depend on GitHub, apart from `${GITHUB_REPOSITORY}` and the job summary; untested |
+
+## Laptop (`rabbitlock run`)
 
 | | macOS | Linux | Windows |
 | --- | --- | --- | --- |
 | Broker and proxy | Yes | Yes | Untested |
 | Agent sandbox | `sandbox-exec` | `bwrap` (install `bubblewrap`) | No |
 | Approval dialog | Yes | `zenity` if installed | No (denies) |
-
-Node.js 20 or newer is required.
+| Terminal approvals | Yes | Yes (needs `bwrap`) | No |
+| Webhook approvals | Yes | Yes | Untested |
 
 ## Agents
 
 | Agent | Status |
 | --- | --- |
-| Claude Code | Verified live, with its own sandbox configured automatically |
-| Agents that sandbox themselves with Seatbelt on macOS (Codex CLI) | Use `--sandbox off` and configure the agent's sandbox; see [Other agents](/guides/other-agents) |
-| Other agents and plain shells | Should work where their tools honour proxy settings; untested |
+| Simulated prompt-injected agent (`examples/ci-attack-demo/attack.mjs`) | Tested under the Action on a GitHub-hosted runner |
+| Claude Code in CI | Example workflow in `examples/ci-attack-demo` (`claude-review-guarded.yml`); not yet verified end to end. It sets `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` to cut traffic to hosts outside the policy |
+| Claude Code on a laptop | Verified live, with its own sandbox configured automatically |
+| Agents that sandbox themselves with Seatbelt on macOS (Codex CLI) | Laptop: use `--sandbox off` and configure the agent's sandbox; see [Other agents](/guides/other-agents) |
+| Other agents | Should work where their tools honour proxy settings and the CA variables; untested |
 
 ## Tools
 
 | Tool | Status |
 | --- | --- |
 | curl | Tested |
-| git over HTTPS (including Basic auth) | Tested; verified with a real GitHub token |
-| Node `fetch` | Tested; needs Node 22.21+ or 24.5+ |
+| git over HTTPS (including Basic auth) | Tested; in CI, through RabbitLock's credential helper |
+| Node `fetch` | Tested; needs Node 22.21+ or 24.5+ (RabbitLock sets `NODE_USE_ENV_PROXY=1`) |
 | Python `requests` / `urllib` | Expected to work via `REQUESTS_CA_BUNDLE` / `SSL_CERT_FILE`; untested |
-| Go tools on macOS (`gh`) | Needs [`rabbitlock ca trust`](/guides/macos-ca-trust) |
+| `gh` | Linux: uses `GH_TOKEN` and `SSL_CERT_FILE`. macOS: needs [`rabbitlock ca trust`](/guides/macos-ca-trust) |
 
 ## Protocols
 
 | | Status |
 | --- | --- |
 | HTTPS over HTTP/1.1 | Supported |
-| Plain HTTP | Forwarded, never injected |
+| Plain HTTP | Forwarded if the host is allowed, never injected |
 | HTTP/2-only clients | Not intercepted |
 | WebSockets | Not intercepted |
+| Anything other than HTTP(S) through the proxy (SSH, databases, DNS) | CI: blocked by the firewall. Laptop: not brokered |

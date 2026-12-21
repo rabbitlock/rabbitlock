@@ -1,12 +1,12 @@
 {
   "name": "rabbitlock",
   "owner": { "name": "Rabbitlock Inc.", "url": "https://rabbitlock.com" },
-  "description": "RabbitLock: one credential policy for every coding agent. The agent only holds placeholders.",
+  "description": "RabbitLock: secrets your AI agents can use but can't steal. The agent only holds placeholders.",
   "plugins": [
     {
       "name": "rabbitlock",
       "source": "./plugins/rabbitlock",
-      "description": "Set up RabbitLock in a project: install the CLI, propose a credential policy, and hand secret entry to the user."
+      "description": "Set up RabbitLock in a project: guard AI agents in GitHub Actions or on this machine, propose the policy, and leave secret values to the user."
     }
   ]
 }

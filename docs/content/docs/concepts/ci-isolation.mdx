@@ -1,0 +1,91 @@
+---
+title: CI isolation
+description: How rabbitlock ci run keeps secrets away from an agent on a Linux runner, and what it does not protect.
+---
+
+`rabbitlock ci run` (and the [GitHub Action](/guides/github-actions) that wraps it) assumes the agent is hostile. It may have been prompt-injected by a PR, an issue or a file, and it can run any command it likes. The goal: it can use the secrets the policy allows, for the requests the policy allows, and can't get a real value out any other way.
+
+## What happens, in order
+
+1. **Loads the policy** and replaces `${GITHUB_REPOSITORY}`.
+2. **Checks the runner.** Linux, root or passwordless sudo, and `iptables`, `ip6tables`, `setfacl` and `useradd` on `PATH`. Anything missing stops the run.
+3. **Reads the secrets** named in the policy from its own environment, which is the step's `env:`. A missing one stops the run.
+4. **Checks the workspace.** It stops if `.git/config` holds a persisted checkout credential, or if a workspace file contains a real secret value.
+5. **Creates private state** in a new `0700` directory under `RUNNER_TEMP`: a CA for this run, receipt checkpoints, and (by default) the receipts. The CA certificate and a copy of the event payload go in a separate, world-readable directory.
+6. **Starts the proxy** on `127.0.0.1` at a random port.
+7. **Prepares the agent user** `rabbitlock-agent`, creating it if needed. It must not be in `sudo`, `admin`, `wheel`, `docker`, `root`, `adm` or `lxd`, or have sudo rights.
+8. **Grants the workspace** to that user with ACLs, and denies it the private directory, `RUNNER_TEMP` and the receipts directory.
+9. **Adds firewall rules** for that user's uid.
+10. **Runs the agent** as that user with an environment built from an allowlist.
+11. **Cleans up:** removes the firewall rules, stops the proxy, gives the workspace back to the runner user, verifies the receipt chain and writes the job summary.
+
+## The agent user
+
+The agent runs through `sudo -u rabbitlock-agent` (or `runuser`) with `env -i`, so nothing is inherited from the runner process. As that user it:
+
+- has no sudo, so it can't change the firewall, read root-only files or become the runner user
+- can't read `/proc/<pid>/environ` of the runner's processes, where the real values are
+- can't open RabbitLock's private directory (CA key, checkpoints) or `RUNNER_TEMP`
+- can read and write the workspace
+
+## The firewall
+
+iptables rules match the agent's uid (`-m owner --uid-owner`) on the `OUTPUT` chain:
+
+- **IPv4:** TCP to `127.0.0.1` on the proxy's port is accepted. Everything else is rejected: other hosts, other local ports, UDP, and DNS.
+- **IPv6:** everything is rejected.
+
+So the only way out is through the proxy. A tool that ignores `HTTPS_PROXY` simply fails to connect. The agent can't resolve names itself either. The proxy resolves the hosts it's asked to reach.
+
+## The environment
+
+The agent's environment is built from an allowlist, not by removing things from the runner's environment:
+
+- **Passed:** `PATH`, locale and terminal settings, `CI`, and the GitHub context variables (repository, ref, SHA, event name, run, actor, workflow, job, server and API URLs, workspace, runner OS and architecture). The full list is in the [GitHub Actions guide](/guides/github-actions#the-agents-environment).
+- **Passed if you name them** with `--env` (the Action's `env` input).
+- **Never passed:** `ACTIONS_*` (runner tokens), `INPUT_*`, `RABBITLOCK_*`, and the files that change later steps (`GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_OUTPUT`, `GITHUB_STATE`, `GITHUB_STEP_SUMMARY`). `GITHUB_EVENT_PATH` points to a copy of the event payload instead of the runner's file.
+- **Dropped:** any variable whose value equals a real secret value.
+- **Added:** a placeholder for each secret (`rl_ph_<NAME>_<128-bit random>`, new each run), proxy and CA variables, and `HOME`, `USER`, `LOGNAME` for the agent user.
+
+For `GITHUB_TOKEN`, the agent also gets `GH_TOKEN` (for `gh`) and a git credential helper, set through `GIT_CONFIG_*`. It clears any other helper and answers with `x-access-token` and the placeholder. Git sends the placeholder in a Basic auth header, and RabbitLock swaps it on requests to `github.com` that the policy allows.
+
+## The proxy
+
+Every connection from the agent goes through the proxy:
+
+| Request | Result | Receipt |
+| --- | --- | --- |
+| HTTPS to a secret's host, with a placeholder the rules allow | Real value swapped in (headers, plus URL or body if `inject` allows), forwarded | `injected` |
+| A placeholder sent to a host not allowed for that secret | `403` | `blocked_host` |
+| A placeholder on an allowed host, but the method or path isn't allowed | `403` | `blocked_request` |
+| A placeholder over plain HTTP | `403` | `blocked_insecure` |
+| The secret needs approval | `403`: there's no approver in CI yet | `denied_approval` |
+| A host that is neither a secret's host nor in `egress` | `403` | `blocked_egress` |
+| A host in `egress` | Tunneled untouched; it can only carry placeholders | none |
+| A response from a secret's host that contains a real value | Value replaced with its placeholder | `scrubbed_response` |
+
+In `ci run`, an unset `egress` list means no extra hosts: only the secrets' hosts are reachable.
+
+### Placeholders in bodies are not swapped by default
+
+Each secret's `inject` setting says where its placeholder may be replaced. The default is `[header]`, which includes git's Basic auth header. A placeholder found in a URL or body is forwarded as it is unless the secret allows `url` or `body`.
+
+This matters because the agent can write to allowed hosts. If bodies were rewritten, an agent told to "post `$GITHUB_TOKEN` in a PR comment" would make RabbitLock publish the real token through api.github.com. With the default, the comment contains the worthless placeholder.
+
+### Response scrubbing
+
+For requests to a secret's host, the proxy asks for an uncompressed response (`accept-encoding: identity`). It replaces any real value of at least 6 characters with its placeholder, in response headers and in the body as it streams, including values split across chunks. This stops an allowed API that echoes a credential from handing it to the agent. Each scrubbed response gets a `scrubbed_response` receipt with a count.
+
+## What is not protected
+
+| Gap | Why | What to do |
+| --- | --- | --- |
+| Misuse through allowed requests | The policy allows them | Narrow `requests` rules and the workflow's `permissions:` |
+| Files the runner user made world-readable outside the workspace | The agent user can read world-readable files | Don't write secrets to disk before the guard step; write them owner-only if you must |
+| Values in the workspace shorter than 6 characters, in files over 2 MiB, in `node_modules` or `.git` (other than `.git/config`), or past the first 20,000 files | The pre-run scan skips them | Keep secrets out of the workspace |
+| Compressed responses | A server that compresses anyway isn't scrubbed | Rare on APIs that honour `identity`; reported in [Limits](/reference/limits) |
+| HTTP/2 and WebSockets | Only HTTP/1.1 is intercepted | Planned |
+| Self-hosted runners that are not ephemeral | A previous job may have left files the agent can read | Use ephemeral runners |
+| `--isolation none` | The agent runs as the runner user with no firewall and could bypass the proxy | Testing only; the summary warns |
+
+Everything RabbitLock knows about the agent's attempts is in the receipts. Blocked requests are listed in the job summary, so you can see what the agent tried.

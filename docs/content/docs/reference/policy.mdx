@@ -1,9 +1,33 @@
 ---
 title: Policy file
-description: The rabbitlock.agent.yaml schema.
+description: The policy schema, for .github/rabbitlock.yml in CI and rabbitlock.agent.yaml on your laptop.
 ---
 
+The policy says which secrets the agent may use, which requests each one may be added to, and which other hosts the agent may reach. It contains no secrets, so commit it.
+
+| Where | File | Found by |
+| --- | --- | --- |
+| CI (`rabbitlock ci run`, the Action) | `.github/rabbitlock.yml` | The Action's `policy` input; `ci run --policy`; else `.github/rabbitlock.yml` in the current directory; else the nearest `rabbitlock.agent.yaml` |
+| Laptop (`rabbitlock run` and the other commands) | `rabbitlock.agent.yaml` | `--policy`; else the current directory, then each parent |
+
+```yaml title=".github/rabbitlock.yml"
+version: 2
+
+egress: [registry.npmjs.org]         # hosts reachable without a secret
+
+secrets:
+  GITHUB_TOKEN:
+    hosts: [api.github.com, github.com]
+    requests:
+      - methods: [GET]
+      - methods: [POST]
+        path_prefix: /repos/${GITHUB_REPOSITORY}/issues
+  ANTHROPIC_API_KEY:
+    hosts: [api.anthropic.com]
+```
+
 ```yaml title="rabbitlock.agent.yaml"
+version: 2
 project: 3f9a1c2b7d4e                  # written by `rabbitlock init`
 
 # Team mode only (written by `rabbitlock team enable`):
@@ -13,27 +37,101 @@ project: 3f9a1c2b7d4e                  # written by `rabbitlock init`
 #   - { name: ana, key: 8c21… }
 
 secrets:
-  GITHUB_TOKEN:
-    hosts: [api.github.com, github.com]
   STRIPE_API_KEY:
     hosts: [api.stripe.com]
     approval: once
+  METRICS_ADMIN_PASSWORD:
+    hosts: [metrics.example.com]
+    inject: [body]                     # sent in a JSON body to a setup API
   INTERNAL_API_KEY:
     hosts: ["*.internal.example.com"]
     approval: every
 ```
 
-## Fields
+## Top-level fields
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `project` | id (`[a-z0-9-]`, 4 to 64 chars) | written by `init` | Without `secrets_file`, secrets and receipts live in `~/.rabbitlock/projects/<project>/` (individual mode) |
-| `secrets_file` | path | none | Set by `team enable`. The encrypted file lives here, relative to the policy file, and is committed (team mode) |
-| `receipts` | path | `~/.rabbitlock/projects/<project>/receipts.jsonl` | Relative to the policy file if set |
-| `recipients` | list of hex keys, or `{ name, key }` | `[]` | Who can decrypt in team mode. Your own key is always added on write. Manage with `rabbitlock team` |
-| `secrets` | map | `{}` | Only secrets listed here reach the agent |
-| `secrets.<NAME>.hosts` | list | required, non-empty | Exact host names, or one leading wildcard |
-| `secrets.<NAME>.approval` | `never` \| `once` \| `every` | `never` | See [Approvals](/guides/approvals) |
+| `version` | `1` or `2` | `1` | Version 2 allows `requests`. `rabbitlock init` writes `2`; `rabbitlock policy migrate` upgrades a version 1 file. |
+| `secrets` | map | `{}` | Only secrets listed here reach the agent, and only as placeholders |
+| `egress` | list of hosts | unset | Hosts the agent may reach without a secret. See [`egress`](#egress) |
+| `project` | id (`[a-z0-9-]`, 4 to 64 chars) | written by `init` | Laptop. Without `secrets_file`, secrets and receipts live in `~/.rabbitlock/projects/<project>/` (individual mode). Ignored by `ci run` |
+| `secrets_file` | path | none | Laptop, team mode. Set by `team enable`. The encrypted file, relative to the policy file, committed. Ignored by `ci run` |
+| `receipts` | path | `~/.rabbitlock/projects/<project>/receipts.jsonl` | Laptop. Relative to the policy file if set. `ci run` uses `--receipts` instead |
+| `recipients` | list of hex keys, or `{ name, key }` | `[]` | Laptop, team mode. Who can decrypt. Manage with `rabbitlock team` |
+
+## Per-secret fields
+
+| Field | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `hosts` | list | required, non-empty | Exact host names, or one leading wildcard. See [Host matching](#host-matching) |
+| `requests` | list | none (any request to an allowed host) | Version 2 only. See [`requests`](#requests) |
+| `inject` | list of `header`, `url`, `body` | `[header]` | Where the placeholder may be replaced with the real value. See [`inject`](#inject) |
+| `approval` | `never` \| `once` \| `every` | `never` | See [Approvals](/guides/approvals). In CI there is no approver yet, so `once` and `every` are denied |
+
+## `requests`
+
+A list of rules. A request may use the secret if it matches **any** rule. Within a rule, every field given must match.
+
+| Field | Meaning |
+| --- | --- |
+| `methods` | Uppercase HTTP methods, for example `[GET, POST]` |
+| `path` | The exact path |
+| `path_prefix` | The path, or anything below it at a `/` boundary: `/v1/orders` matches `/v1/orders` and `/v1/orders/42`, not `/v1/orders-old` |
+
+Each rule needs at least one field, and can't have both `path` and `path_prefix`. Paths:
+
+- are compared without the query string, exactly and case-sensitively
+- must start with `/` and contain only letters, digits, `_`, `~`, `.`, `-` and `/`
+- may not contain `.` or `..` segments, empty segments (`//`) or percent-encoding
+
+A request whose path contains a placeholder is blocked for a secret with path rules. With version 2, RabbitLock also requires the request's `Host` header to match the host the agent connected to.
+
+```yaml
+requests:
+  - methods: [GET]                       # any GET
+  - methods: [POST]
+    path_prefix: /repos/o/r/issues       # POST under /repos/o/r/issues
+  - path: /graphql                       # any method on exactly /graphql
+```
+
+A request that doesn't match gets a `403` and a `blocked_request` receipt. It never reaches the host.
+
+## `inject`
+
+Where RabbitLock may replace the placeholder with the real value:
+
+| Value | Where |
+| --- | --- |
+| `header` (default) | Request headers, including inside an `Authorization: Basic` credential (as git sends) |
+| `url` | The request path and query string. The value is percent-encoded |
+| `body` | JSON (`application/json`, `*+json`), form (`application/x-www-form-urlencoded`) and `text/*` bodies up to 1 MiB, uncompressed. The value is escaped for the format |
+
+A placeholder found anywhere `inject` doesn't allow is forwarded unchanged. It's still checked against the secret's `hosts` and `requests`.
+
+Allow `url` or `body` only for hosts that won't store or show what they receive. If the agent can write the placeholder into something the host publishes, such as a comment, an issue or a log, the real value would be published. That's why the default is `[header]`.
+
+<Callout type="warn" title="Changed in 0.5.0">
+Before 0.5.0, placeholders were replaced in headers, URLs and bodies. A secret that has to go in a URL or a request body now needs `inject: [url]` or `inject: [body]`. See the [changelog](/changelog).
+</Callout>
+
+## `egress`
+
+Hosts the agent may reach without a secret, such as a package registry. Same syntax as `hosts`. The secrets' own hosts are always reachable and don't need to be listed.
+
+| `egress` | `rabbitlock ci run` | `rabbitlock run` (laptop) |
+| --- | --- | --- |
+| unset | Only the secrets' hosts | Any host |
+| `[]` | Only the secrets' hosts | Only the secrets' hosts |
+| `[a, b]` | The secrets' hosts, `a` and `b` | The secrets' hosts, `a` and `b` |
+
+A connection to any other host gets a `403` and a `blocked_egress` receipt. Traffic to an `egress` host is tunneled without inspection, so it can only ever carry placeholders.
+
+Only `ci run` backs this with a firewall. On a laptop, `egress` applies to traffic that goes through the proxy; RabbitLock doesn't stop a tool that ignores the proxy settings.
+
+## `${GITHUB_REPOSITORY}`
+
+`rabbitlock ci run` replaces every `${GITHUB_REPOSITORY}` in the file with the `GITHUB_REPOSITORY` environment variable (`owner/repo`) before parsing it. It stops with an error if the variable is unset or not of that form. Other commands don't expand it.
 
 ## Host matching
 
@@ -45,8 +143,12 @@ secrets:
 
 Malformed entries are errors, never guesses. A typo must not silently widen or drop protection. RabbitLock refuses to run with:
 
+- an unknown field, at the top level, in a secret or in a request rule
+- a `version` other than `1` or `2`, or `requests` in a version 1 policy
 - a secret name that doesn't match `^[A-Z][A-Z0-9_]*$`
-- a missing or empty `hosts` list, or an invalid host entry
+- a missing or empty `hosts` list, or an invalid host entry in `hosts` or `egress`
+- an empty `requests` list, a rule with no fields, lowercase methods, both `path` and `path_prefix`, or an invalid path
+- an `inject` list that is empty, repeats a value, or has a value other than `header`, `url` or `body`
 - an `approval` value other than `never`, `once` or `every`
 - a `project` id with characters other than `a-z`, `0-9` and `-`
 - `recipients` entries that aren't a hex key or `{ name, key }`

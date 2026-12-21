@@ -1,5 +1,7 @@
 # A real agent: Claude Code reviews pull requests under RabbitLock. The agent holds placeholders
 # for both keys; RabbitLock swaps them in only for api.anthropic.com and the GitHub paths in the policy.
+# The agent is limited to `gh api` on REST paths: most other gh commands use POST /graphql, which this
+# policy does not allow. Not yet verified with a real Claude run (roadmap task 1.5).
 name: Claude review (RabbitLock)
 on:
   pull_request:
@@ -24,4 +26,5 @@ jobs:
           env: CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
           command: >-
             claude -p "Review pull request #${{ github.event.pull_request.number }} in $GITHUB_REPOSITORY.
-            Use gh to read the diff and post one review comment." --allowedTools "Bash(gh:*)"
+            Read it with the REST API via gh api (repos/$GITHUB_REPOSITORY/pulls/N and its files) and post one
+            comment with gh api repos/$GITHUB_REPOSITORY/issues/N/comments." --allowedTools "Bash(gh api:*)"

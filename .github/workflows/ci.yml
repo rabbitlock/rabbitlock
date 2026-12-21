@@ -99,6 +99,6 @@ jobs:
 
       - name: Check key routes exist
         run: |
-          for f in index.html quickstart.html concepts/how-it-works.html reference/cli.html security.html llms.txt agents.md guides/agent-setup.html api/search; do
+          for f in index.html quickstart.html guides/github-actions.html concepts/ci-isolation.html concepts/how-it-works.html reference/cli.html reference/policy.html security.html llms.txt agents.md guides/agent-setup.html api/search; do
             test -e "out/$f" || { echo "missing out/$f"; exit 1; }
           done

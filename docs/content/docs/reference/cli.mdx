@@ -7,7 +7,42 @@ description: Every rabbitlock command, flag and default.
 rabbitlock <command> [options]
 ```
 
-Global option: `--policy PATH` uses a specific policy file. Without it, RabbitLock uses `rabbitlock.agent.yaml` from the current directory or the nearest parent.
+Global option: `--policy PATH` uses a specific policy file. Without it, RabbitLock uses `rabbitlock.agent.yaml` from the current directory or the nearest parent. `ci run` looks for `.github/rabbitlock.yml` first.
+
+| Command | Where |
+| --- | --- |
+| [`ci run`](#ci-run) | CI runners (Linux) |
+| [`run`](#run), [`init`](#init), [`set`](#set-name), [`import`](#import-file), [`status`](#status), [`key`](#key), [`team`](#team), [`policy migrate`](#policy-migrate), [`ca`](#ca) | Your laptop |
+| [`receipts`](#receipts) | Both: reads the receipts of the policy's project |
+
+## `ci run`
+
+```bash
+rabbitlock ci run [--policy PATH] [--receipts PATH] [--isolation user|none] [--user NAME] \
+  [--env NAME]... [--quiet] -- <command> [args...]
+```
+
+Runs an AI agent on a CI runner with secrets it can use but can't steal. The [GitHub Action](/guides/github-actions) wraps it. How it works: [CI isolation](/concepts/ci-isolation).
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--policy` | `.github/rabbitlock.yml` if it exists, else the nearest `rabbitlock.agent.yaml` | The policy file. `${GITHUB_REPOSITORY}` in it is replaced with the environment variable |
+| `--receipts` | a file in a private directory under `RUNNER_TEMP` | Where to write the signed receipts |
+| `--isolation` | `user` | `user`: run the agent as an unprivileged user whose network only reaches the proxy. `none`: run it as the current user with no firewall, for testing only |
+| `--user` | `rabbitlock-agent` | The agent user. Created if it doesn't exist; refused if it has sudo rights or is in a privileged group |
+| `--env NAME` | none | Pass a non-secret variable to the agent. Repeat it, or separate names with commas. `ACTIONS_*`, `INPUT_*`, `RABBITLOCK_*`, `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_OUTPUT`, `GITHUB_STATE`, `GITHUB_STEP_SUMMARY` and `GITHUB_EVENT_PATH` are refused |
+| `--quiet` | off | Don't print the start line and summary to standard error |
+
+The `--` and a command are required.
+
+- **Secrets** are read from `ci run`'s own environment, one per name in the policy. A missing one is an error. The agent gets placeholders.
+- **Requirements** with `--isolation user`: Linux; root or passwordless sudo; `iptables`, `ip6tables`, `setfacl` and `useradd`.
+- **Refuses to start** if `.git/config` holds a persisted checkout credential, or a workspace file contains a real secret value.
+- **`egress`** unset in the policy means only the secrets' hosts are reachable.
+- **Approvals** (`approval: once` or `every`) are denied, with reason `no_approver_in_ci`.
+- **Afterwards** it verifies the receipt chain and appends a summary to `$GITHUB_STEP_SUMMARY` (if set) and standard error.
+
+It exits with the agent's exit code, and forwards `SIGINT` and `SIGTERM` to the agent.
 
 ## `init`
 
@@ -88,11 +123,13 @@ Shows the setup state and the next steps, never values.
 
 ```bash
 rabbitlock key               # print your public key
+rabbitlock key approval      # print your approval webhook request verification key
 rabbitlock key protect       # encrypt your identity with a passphrase, or change it
 rabbitlock key unprotect     # remove the passphrase
 ```
 
 - **`key`** prints your public key. It's safe to share: a teammate adds it with `rabbitlock team add`. It never needs the passphrase.
+- **`key approval`** prints the Ed25519 public key that approval webhook receivers use to verify RabbitLock's requests. See [Approvals](/guides/approvals#webhook).
 - **`key protect`** encrypts `~/.rabbitlock/identity` with a passphrase (scrypt, then AES-256-GCM). The new passphrase is typed twice, or read as one line from stdin for automation. It must be at least 12 characters. If the identity already has one, it asks for the current passphrase first.
 - **`key unprotect`** asks for the passphrase and writes the plain identity back (still mode `0600`).
 
@@ -116,6 +153,14 @@ rabbitlock team ls
 
 The other `team` commands need team mode.
 
+## `policy migrate`
+
+```bash
+rabbitlock policy migrate [--policy PATH]
+```
+
+Adds `version: 2` to a version 1 policy, keeping its comments and every other setting. Version 2 allows `requests` rules. It does nothing if the policy is already version 2.
+
 ## `ls`
 
 Lists every name in the secrets file or the policy, with its status. Never prints values, and reads names without decrypting (SOPS keeps names in clear), so it needs no passphrase.
@@ -129,25 +174,36 @@ OLD_TOKEN                    not brokered (no policy)
 ## `run`
 
 ```bash
-rabbitlock run [--sandbox auto|on|off] [--quiet] -- <command> [args...]
+rabbitlock run [--sandbox auto|on|off] [--approval-channel dialog|terminal|webhook] \
+  [--approval-timeout SECONDS] [--quiet] -- <command> [args...]
 ```
 
-Runs `<command>` with brokered credentials. See [How it works](/concepts/how-it-works).
+Runs `<command>` on your machine with brokered credentials. See [How it works](/concepts/how-it-works).
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--sandbox` | `auto` | `auto` sandboxes when possible and otherwise warns; `on` refuses to start without a sandbox; `off` disables it. See [Agent sandbox](/concepts/sandbox). |
+| `--approval-channel` | `dialog` | How approvals are asked: an OS dialog, the terminal you started RabbitLock from, or a signed webhook. See [Approvals](/guides/approvals). |
+| `--approval-timeout` | `120` | Seconds to answer each approval, from 1 to 3600. No answer is a deny. |
 | `--quiet` | off | Suppress the startup line |
+
+`--approval-channel terminal` needs an OS sandbox and doesn't work with `claude`; use the dialog for Claude Code. `--approval-channel webhook` needs `RABBITLOCK_APPROVAL_WEBHOOK_URL` and `RABBITLOCK_APPROVAL_WEBHOOK_PUBLIC_KEY`.
 
 The command fails before launching if the policy names a secret that isn't stored. It exits with the agent's exit code, and forwards `SIGINT` and `SIGTERM` to the agent.
 
 ## `receipts`
 
 ```bash
-rabbitlock receipts [--tail N]     # default 20
+rabbitlock receipts [--tail N]                       # default 20
+rabbitlock receipts verify
+rabbitlock receipts export --format jsonl|otlp|ocsf
 ```
 
-Prints recent receipts: time, decision, secrets, request and status. See [Receipt format](/reference/receipt-format).
+- **`receipts`** prints recent receipts: time, decision, secrets, request, status and approval. See [Receipt format](/reference/receipt-format).
+- **`verify`** checks every signature and the hash chain against the signed checkpoint in `~/.rabbitlock/receipt-checkpoints/`. It detects edited, deleted, reordered and truncated entries. It exits `1` on a failure or when there are no signed receipts. Unsigned receipts written before 0.5.0 are reported as a legacy prefix.
+- **`export`** verifies a snapshot and writes it to standard output: `jsonl` (the original lines), `otlp` (an OpenTelemetry logs request, protobuf JSON) or `ocsf` (OCSF 1.7.0 events, one per line). Don't redirect it into the receipt file itself.
+
+None of these needs your passphrase. In CI, the receipts are verified by `ci run` itself and summarized in the job summary.
 
 ## `ca`
 

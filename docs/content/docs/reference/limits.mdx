@@ -3,14 +3,37 @@ title: Limits
 description: What RabbitLock does not do today. Kept current, and every limit is stated plainly.
 ---
 
+## Everywhere
+
 | Limit | Impact | Workaround |
 | --- | --- | --- |
-| **Authorized misuse** | An agent can do anything a token allows on its allowed host | Narrowly scoped tokens; `approval: once` or `every` |
+| **Authorized misuse** | An agent can do anything the policy allows with a secret: every request matching the host and `requests` rules gets the real value | Narrow `requests` rules and narrowly scoped tokens (in Actions, `permissions:`) |
+| **GraphQL and other single-endpoint APIs** | Rules match the method and path, not the body. `POST /graphql` allows queries and mutations alike | Prefer REST endpoints where you can; rely on the token's own scope |
+| **HTTP/2-only clients, WebSockets** | Not intercepted. HTTP/2 isn't negotiated with intercepted hosts, so clients that need it fail; WebSocket upgrades to those hosts aren't brokered | Planned |
+| **Compressed responses** | RabbitLock asks allowed hosts for uncompressed responses. A host that compresses anyway isn't scrubbed, so an echoed value could reach the agent | Rare; planned |
+| **Values shorter than 6 characters** | Not scrubbed from responses, and not looked for in the CI workspace scan | Use real credentials, which are longer |
+| **Bodies over 1 MiB, compressed or multipart** | With `inject: [body]`, not substituted, so they carry only the placeholder (the request fails safely) | Planned |
+| **Placeholders in URLs and bodies** | Not swapped unless the secret allows `url` or `body` (since 0.5.0) | Add `inject: [url]` or `inject: [body]` where a service needs it |
+
+## In CI (`rabbitlock ci run`)
+
+| Limit | Impact | Workaround |
+| --- | --- | --- |
+| **Linux runners only** | macOS and Windows runners can't run the isolated agent user | Use an Ubuntu runner. `--isolation none` exists for testing only |
+| **Needs root or passwordless sudo, `iptables`, `ip6tables`, `setfacl`** | Some self-hosted runners and containers lack them | GitHub-hosted runners have them; on self-hosted runners, see [GitHub Actions](/guides/github-actions#requirements) |
+| **No approver in CI** | Secrets with `approval: once` or `every` are always denied | Use `approval: never` with narrow `requests` rules; CI approvals are planned |
+| **World-readable files outside the workspace** | Files the runner user (or an earlier step) made world-readable are readable by the agent user | Don't write secrets to disk before the guard step; if you must, make them owner-only |
+| **Workspace scan bounds** | The pre-run scan skips `node_modules`, `.git` (except `.git/config`), files over 2 MiB and files past the first 20,000 | Keep secrets out of the workspace |
+| **Non-ephemeral self-hosted runners** | Files left by earlier jobs may be readable | Use ephemeral runners |
+| **Offline receipt verification** | The chain is verified on the runner; a downloaded artifact can't be verified offline yet | Keep the job summary, which shows the result and the signing key |
+
+## On your laptop (`rabbitlock run`)
+
+| Limit | Impact | Workaround |
+| --- | --- | --- |
+| **No network isolation** | `egress` applies to traffic through the proxy; a tool that ignores the proxy settings can reach any host, though only with placeholders | Treat `egress` on a laptop as a guard rail, not a boundary |
 | **No sandbox available** (Windows, Linux without `bubblewrap`, already-sandboxed environments) | The agent could read your key file | Install `bubblewrap`; use `--sandbox on` to refuse instead |
 | **Self-sandboxing agents other than Claude Code** | Can't be nested inside RabbitLock's sandbox on macOS | `--sandbox off` plus the agent's own sandbox rules |
-| **Responses are not scrubbed** | An allowed API that echoes the token back would show it to the agent | Avoid such endpoints; planned |
-| **Bodies over 1 MiB, compressed or multipart** | Not substituted, so they carry only the placeholder (the request fails safely) | Planned |
-| **HTTP/2-only clients, WebSockets** | Not intercepted | Planned |
 | **Local CA has no name constraints** | Anyone with the CA key could impersonate any site to programs that trust it | The key is encrypted under your identity (set a passphrase with `rabbitlock key protect`), and the sandbox denies the agent access to it. Run `rabbitlock ca untrust` when you're done |
 | **Identity without a passphrase** (the default) | Any program running as you, outside the agent sandbox, can read the key file | `rabbitlock key protect` |
 | **Key in memory during a session** | While `rabbitlock run` runs, the unlocked key, the CA key and the secrets are in its memory | Same-user memory reads need debugger rights on macOS, and are blocked from descendant processes by Linux's default `ptrace_scope` |

@@ -1,27 +1,42 @@
 ---
 title: Receipts
-description: A record of every use of every secret, with nothing worth stealing in it.
+description: A signed record of every decision about every secret, with nothing worth stealing in it.
 ---
 
-Every injection, block and denial is appended to a JSON Lines file, `.rabbitlock/receipts.jsonl` by default:
+Every use of a secret, every blocked request and every approval decision is appended to a JSON Lines log:
 
 ```json
-{"ts":"2026-11-23T15:55:08.586Z","session":"8a1f…","secrets":["GITHUB_TOKEN"],"host":"api.github.com","method":"GET","path":"/user","decision":"injected","status":200}
+{"host":"api.github.com","method":"GET","path":"/repos/o/r","secrets":["GITHUB_TOKEN"],"decision":"injected","status":200,"ts":"2026-12-21T16:40:01.586Z","session":"8a1f…","version":1,"logId":"c0e4…","sequence":3,"previousHash":"9b77…","signature":"…"}
+{"decision":"blocked_egress","host":"example.com","port":443,"method":"CONNECT","ts":"2026-12-21T16:40:01.902Z","session":"8a1f…","version":1,"logId":"c0e4…","sequence":4,"previousHash":"1f0a…","signature":"…"}
 ```
 
-- **Never the value.** As a second safety net, any real value that somehow reached a receipt line would be replaced with `[REDACTED]` before writing.
+- **Never the value.** Receipts name secrets, never their values. As a second safety net, a real value that reached a receipt field would be replaced with `[REDACTED]` before writing.
 - **No query strings.** Paths are recorded without them.
-- **Tamper-resistant during a session.** The sandboxed agent can't write to the receipts directory.
+- **Signed and chained.** Each line carries the SHA-256 of the line before it and an Ed25519 signature. Editing, removing or reordering a line breaks the chain.
+- **Out of the agent's reach.** On a laptop, the [sandbox](/concepts/sandbox) stops the agent writing to the receipts. In CI, the receipts are in a directory the agent user can't open.
 
-Read them with:
+## In CI
+
+`rabbitlock ci run` writes one log per run, signed with a key created for that run. When the agent exits, it:
+
+- verifies the chain
+- adds a summary to the GitHub job summary: uses allowed and blocked, hosts blocked, approvals denied, values scrubbed from responses, the verification result, the signing public key, and a table of blocked requests
+
+The Action uploads the log as an artifact. See [Reading the results](/guides/github-actions#reading-the-results).
+
+## On your laptop
 
 ```bash
-rabbitlock receipts            # last 20
+rabbitlock receipts                     # last 20
 rabbitlock receipts --tail 200
+rabbitlock receipts verify              # check signatures and the chain
+rabbitlock receipts export --format ocsf > receipts.ocsf.jsonl
 ```
+
+The signing key is derived from your identity. A signed checkpoint in `~/.rabbitlock/receipt-checkpoints/` records the head of the chain, so `verify` also detects a truncated or deleted log. Exports: `jsonl`, `otlp` (OpenTelemetry) and `ocsf`.
 
 Field-by-field reference: [Receipt format](/reference/receipt-format).
 
 <Callout>
-Receipts are local and per developer today. Signed, tamper-evident receipts with export to security tools, and collection across a team, are on the [roadmap](/roadmap).
+Receipts stay where they are written: on your machine, or in the workflow's artifacts. Collecting them across repositories, with retention and search, is on the [roadmap](/roadmap). Verifying a downloaded CI artifact offline isn't supported yet.
 </Callout>

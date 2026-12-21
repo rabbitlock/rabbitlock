@@ -14,16 +14,22 @@ This works for anything set up **over HTTPS**: a setup API, a sign-up endpoint, 
 
 ### Add the secret to your policy
 
-Allow it only for the service that should receive it:
+Allow it only for the service that should receive it, and only in the part of the request where the service expects it:
 
 ```yaml title="rabbitlock.agent.yaml"
+version: 2
 secrets:
   METRICS_ADMIN_PASSWORD:
     hosts: [metrics.example.com]
+    inject: [body]          # setup APIs take the password in a JSON or form body
+    requests:
+      - { methods: [POST], path: /api/setup }
     approval: once
 ```
 
-`approval: once` shows you a dialog the first time the agent uses it in a session, which is a good fit for one-off setup.
+- **`inject: [body]` is required** for a value sent in a request body. Since 0.5.0, placeholders are swapped only in headers unless the secret allows `body` (or `url`). Without it, the service receives the placeholder as the password.
+- **`requests`** limits the secret to the setup call. With `inject: [body]`, any request the rules allow can carry the real value in its body. If the service could show that body back, for example in a profile field, keep the rule tight.
+- **`approval: once`** shows you a dialog the first time the agent uses it in a session, which is a good fit for one-off setup.
 
 </Step>
 <Step>
@@ -76,7 +82,7 @@ curl https://metrics.example.com/api/setup \
   -d "{\"email\":\"admin@example.com\",\"password\":\"$METRICS_ADMIN_PASSWORD\"}"
 ```
 
-RabbitLock replaces the placeholder in the JSON body (escaped correctly) and forwards the request. The same placeholder sent to any other host stays a useless string. The receipt records that `METRICS_ADMIN_PASSWORD` was used on `POST metrics.example.com/api/setup`.
+Because the secret allows `body`, RabbitLock replaces the placeholder in the JSON body (escaped correctly) and forwards the request. The same placeholder sent to any other host stays a useless string. The receipt records that `METRICS_ADMIN_PASSWORD` was used on `POST metrics.example.com/api/setup`.
 
 </Step>
 </Steps>
@@ -96,4 +102,5 @@ Generating over an existing secret is refused, because anything still using the 
 - **Setup over SSH or on the server itself** (a command that creates a user, a config file). RabbitLock only handles HTTPS requests from the agent's machine.
 - **Browser forms.** When an agent drives a browser, that traffic doesn't go through RabbitLock.
 - **Getting the value back later.** There is no `rabbitlock get`. If you'll need the password yourself, use `--reveal` or `--to-command`.
-- **Services that transform the password in the browser** before sending it, or that only accept it in a format RabbitLock doesn't rewrite. See the [limits](/reference/limits) for supported request types.
+- **Services that transform the password in the browser** before sending it, or that only accept it in a format RabbitLock doesn't rewrite. Bodies are rewritten only for JSON, form and `text/*` content, up to 1 MiB and uncompressed. See the [limits](/reference/limits).
+- **CI.** `rabbitlock set --generate` stores secrets on your machine. In CI, secrets come from the workflow's `env:`, and `approval` isn't available yet.

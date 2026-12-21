@@ -3,69 +3,63 @@ title: Roadmap
 description: What RabbitLock does today, what comes next, and in what order. Nothing here is shipped until a release says so.
 ---
 
-RabbitLock is **one credential policy, approval and receipt layer for every coding agent**. Today it enforces the policy with its own local proxy. The roadmap applies the same policy through each agent platform's built-in credential features, evidence a security team can rely on, and the engineering needed for 1.0.
+RabbitLock: **secrets your AI agents can use but can't steal.** It starts with AI agents running in CI, GitHub Actions first: there, agents read text anyone can write while holding real credentials.
 
-Planned items have no dates. They ship in the order below, and the [changelog](/changelog) records what actually shipped.
+Planned items have no dates. They ship in the order below. The [changelog](/changelog) records what actually shipped, and every new protection comes with an attack it's tested against.
 
-## Available today (0.4.x)
+## In 0.5.0 (unreleased)
 
-- One policy file: per-key host allowlists and approval rules (`never`, `once`, `every`)
-- RabbitLock's own proxy for any agent on macOS and Linux; Claude Code's sandbox configured automatically
-- Approval dialogs, and a receipt of every use, without values
-- Encrypted storage (post-quantum hybrid SOPS), on your machine or shared with teammates through git; optional passphrase
-- Agent-led setup, generated secrets the agent never sees, `.env` import
+- **The agent guard Action and `rabbitlock ci run`:** the agent runs as an unprivileged user with no sudo, its network limited by iptables to RabbitLock's proxy, with an allowlisted environment and placeholders for every secret, including `GITHUB_TOKEN`, git and `gh`. It refuses persisted checkout credentials.
+- **Per-request policy:** for each secret, hosts, methods and paths, and where in the request it may be injected (headers by default). An `egress` allowlist for everything else.
+- **Response scrubbing:** real values echoed back by an allowed API are replaced with their placeholders.
+- **Signed receipts** of every decision, in the job summary and as an artifact, exportable as JSONL, OpenTelemetry and OCSF.
+- **An attack demo:** a simulated prompt-injected agent and workflows that run it with and without RabbitLock.
+- **On your laptop:** `rabbitlock run` with encrypted storage, an OS sandbox, and approvals through a dialog, the terminal or a signed webhook.
 
-## 1. Check which platforms can be driven (done, 2026-11-24)
+## Next: first release and the public demo
 
-We checked 17 agent platforms' built-in credential features against vendor documentation, and tested Claude Code and Codex by hand. Results: [integration matrix](/reference/integration-matrix).
+- Publish `@rabbitlock/cli` 0.5.0 and tag the Action, so `uses: rabbitlock/rabbitlock/agent-guard@v0` works from any repository.
+- Run the attack demo in a public repository, unguarded and guarded, and publish both job summaries.
+- Run Claude Code reviewing pull requests under the Action, with an injected issue, and publish the result.
+- Work with teams running agents in CI on their real workflows. What they hit decides the order of the next section.
 
-- Five platforms can be configured end to end from a file or an API, secret and hosts: Claude Code CLI, Codex CLI, Claude Managed Agents, the OpenAI Agents API and Daytona. Adapters go ahead.
-- None records each use of a credential or lets an outside approver hold one. Through a platform's built-in feature, RabbitLock can apply one policy and detect drift. Per-use approvals and receipts need RabbitLock's own proxy.
-- Claude Code on the web and Codex cloud are configured only in their UIs, and Copilot, Cursor and Devin give the agent the real value.
+## Then: usable by a real team
 
-## 2. Policy v2 and platform adapters
+- **Audit mode and policy generation:** run once recording everything except leaks of real values, then generate the tightest policy that allows what the agent actually did.
+- **Approvals for blocked requests:** a maintainer approves one specific blocked request from a PR comment or a passkey page. The approval is bound to the exact method, host, path and body, has a timeout, and denies by default.
+- **Policy templates** for Claude Code, Codex CLI, Gemini CLI, OpenCode and Aider, and `rabbitlock ci init --agent <name>`.
+- **HTTP/2 and WebSocket interception.**
+- **Self-hosted runners:** documented requirements, including ephemeral runners and Actions Runner Controller.
+- **A GitHub Marketplace listing** for the Action.
+- **Verifying receipts after the run:** print the run's public key and checkpoint in the job summary, and verify a downloaded receipts artifact against them.
 
-- Rules per HTTP method and path, not just per host.
-- `rabbitlock plan` and `rabbitlock apply` configure a platform's built-in credential feature from your policy. First: Claude Code CLI, Codex CLI and Claude Managed Agents. Next: Daytona, the OpenAI Agents API and Docker Sandboxes.
-- `rabbitlock check` reports where a platform's configuration has drifted from the policy.
-- RabbitLock's own proxy stays the fallback wherever a platform has no built-in feature.
+## Then: for organizations
 
-## 3. Verifiable receipts
+- **A GitHub App** that finds workflows running agents without the guard.
+- **One policy for every repository** in an organization, which a repository can only make stricter.
+- **Short-lived, narrower credentials:** a GitHub App token per job with only the permissions the policy needs, and cloud credentials through OIDC, still kept out of the agent.
+- **Receipts collected in one place**, with search, retention and export.
+- **Approval routing** to the code owners of the touched paths, or a named team.
 
-- One receipt format across the proxy and every adapter. For platforms that don't log each use, adapters record what was configured, where and when.
-- Receipts are hash-chained and signed. `rabbitlock receipts verify` detects edits, deletions and reordering.
-- Export to OpenTelemetry and OCSF for security tools.
+## 1.0
 
-## 4. Approvals beyond the desktop dialog
+- An external security audit of the proxy, the isolation and the receipts, and fuzzing of the policy, header and body parsers.
+- A CA per run limited to the policy's hosts.
+- Releases with npm provenance, a signed Action release and an SBOM.
+- Tests on Node 20, 22 and 24, on Ubuntu 22.04 and 24.04 and arm64 runners, with the attack demo on every pull request.
+- Secrets from cloud KMS, 1Password and HashiCorp Vault, without a RabbitLock server holding keys.
+- Policy and receipt formats frozen, with semver and a deprecation policy.
 
-- Terminal and webhook/Slack approvals, with timeouts that deny by default.
-- Approvals on platforms that expose a hook for them. Today those hooks approve a tool call or a new host, not a single use of a key.
+## Later, if there's demand
 
-## 5. Proxy hardening
+- GitLab CI and other CI systems.
+- Single sign-on, SIEM streaming and long retention.
+- More for laptop agents, beyond keeping `rabbitlock run` working.
 
-- **Responses:** secrets that an allowed API echoes back are scrubbed.
-- **Protocols:** HTTP/2 and WebSocket support.
-- **Local CA:** limited to the hosts in your policy.
-- **Short-lived credentials** issued per request, where the provider supports it.
-- **Other secret sources:** keys from 1Password, HashiCorp Vault and AWS Secrets Manager.
-- **CI:** decrypts through your cloud KMS with OIDC, so no RabbitLock server ever holds keys.
-- **Self-hosted sandboxes:** the proxy runs as an egress gateway.
+## Not planned
 
-## 6. 1.0
-
-- An external security audit, and fuzzing of every parser.
-- Releases published with npm provenance from CI, signed tags and an SBOM.
-- Tests on Node 20, 22 and 24, on macOS and Linux, and against real agent CLIs.
-- Stored formats frozen, with a deprecation policy and migration commands.
-- `rabbitlock doctor`, and a key backup and recovery story.
-
-## Later: team and enterprise
-
-- Receipts collected across a team.
-- Signed organization policy distributed to developers and CI.
-- Revoking access mid-session.
-- SSO.
-
-Your keys stay in your own store or KMS. There is no hosted secrets workspace.
+- Configuring each agent vendor's own credential features from one policy. Built experimentally and removed before release in 0.5.0: those features were experimental or in beta, and gave no per-use receipts.
+- A hosted secrets workspace, or RabbitLock servers holding your keys.
+- Brokering inside first-party cloud agents, which manage their own credentials.
 
 Tell us what you'd move up: [contact@rabbitlock.com](mailto:contact@rabbitlock.com) or [GitHub issues](https://github.com/rabbitlock/rabbitlock/issues).

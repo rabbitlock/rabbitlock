@@ -4,7 +4,7 @@
 
 ## Format
 
-Version 1 keeps the existing event fields such as `ts`, `session`, `decision`, and the applicable request, launch or configuration metadata. The proxy, native CLI adapters, Managed Agents adapter, and secret generator all use the same format:
+Version 1 keeps the existing event fields such as `ts`, `session`, `decision`, and the applicable request or launch metadata. The proxy (under both `run` and `ci run`), the approval engine, and the secret generator all use the same format:
 
 | Field | Encoding | Meaning |
 | --- | --- | --- |
@@ -14,7 +14,7 @@ Version 1 keeps the existing event fields such as `ts`, `session`, `decision`, a
 | `previousHash` | Hex SHA-256 or null | Digest of the full previous record including its newline, or of the entire pre-existing legacy prefix for the first signature. Null for an empty log |
 | `signature` | Unpadded base64url | Ed25519 signature of the UTF-8 JSON object with the final `signature` property omitted, followed by a newline |
 
-The CLI uses Node's compact JSON serialization and the emitted property order. It redacts credential values before serialization and signing. It derives the Ed25519 seed from the existing 32-byte identity seed with HKDF-SHA256, an empty salt, and the UTF-8 domain string `rabbitlock receipt signing v1`. The signing key stays in process memory. The checkpoint stores the DER SubjectPublicKeyInfo as unpadded base64url and signs its own document with the same serialization.
+The CLI uses Node's compact JSON serialization and the emitted property order. It redacts credential values before serialization and signing. It derives the Ed25519 seed from a 32-byte seed with HKDF-SHA256, an empty salt, and the UTF-8 domain string `rabbitlock receipt signing v1`. On a laptop that seed is the identity seed. `ci run` uses a random seed per run (see [CI runs](#ci-runs)). The signing key stays in process memory. The checkpoint stores the DER SubjectPublicKeyInfo as unpadded base64url and signs its own document with the same serialization.
 
 ## Checkpoint and recovery
 
@@ -23,8 +23,6 @@ The checkpoint is named with the SHA-256 of the receipt file's absolute path aft
 Writers serialize appends using a per-log lock. Before appending, a writer saves the exact next signed line as pending in the checkpoint. It appends and flushes the log, then atomically advances the checkpoint. After an interruption, the next writer can complete an append when the bytes after the committed head are an exact prefix of the pending line. Verification only reads the files.
 
 The protected local checkpoint is the trust anchor for detecting a truncated or missing log. Keep it with the log when making local backups. Replacing the log and checkpoint together with an older valid snapshot requires an independent head or checkpoint to detect. Each local chain is tied to one RabbitLock signing identity.
-
-Target configuration commands that write receipts unlock the identity. `plan` retains its read-only workflow and needs no signing key.
 
 ## Local approval receipts
 
@@ -44,21 +42,20 @@ rabbitlock receipts export --format otlp > rabbitlock-receipts.otlp.json
 rabbitlock receipts export --format ocsf > rabbitlock-receipts.ocsf.jsonl
 ```
 
-Export reads and verifies one local snapshot before writing to stdout. The JSONL format copies the original bytes, including any unsigned legacy prefix. For independent verification retain the original JSONL and the trusted checkpoint. OTLP writes a single OpenTelemetry `ExportLogsServiceRequest` in protobuf JSON encoding. It puts the receipt in the log body and adds searchable attributes for the decision, target, and network endpoint where available. The event time comes from the source when present and the observed time comes from the local receipt. [OTLP specification](https://opentelemetry.io/docs/specs/otlp/) · [OpenTelemetry Logs data model](https://opentelemetry.io/docs/specs/otel/logs/data-model/)
+Export reads and verifies one local snapshot before writing to stdout. The JSONL format copies the original bytes, including any unsigned legacy prefix. For independent verification retain the original JSONL and the trusted checkpoint. OTLP writes a single OpenTelemetry `ExportLogsServiceRequest` in protobuf JSON encoding. It puts the receipt in the log body and adds searchable attributes for the decision, session, approval, and network endpoint where available. [OTLP specification](https://opentelemetry.io/docs/specs/otlp/) · [OpenTelemetry Logs data model](https://opentelemetry.io/docs/specs/otel/logs/data-model/)
 
-OCSF writes one 1.7.0 event per line. Proxy HTTP decisions map to HTTP Activity (4002), imported network policy observations with an endpoint to Network Activity (4001), and local session lifecycle to Application Lifecycle (6002). Configuration events and administrative audit observations map to Entity Management (3004), which also carries network policy snapshots that have no identifiable source or destination endpoint. The original receipt is preserved under `unmapped.rabbitlock`. Configuration receipts contain the effective credential scopes and configuration digest. Local drift receipts also include the observed digest when a config exists. Managed vault drift receipts identify which fields differ. [OCSF 1.7.0 source](https://github.com/ocsf/ocsf-schema/tree/v1.7.0)
+OCSF writes one 1.7.0 event per line. Proxy HTTP decisions (including `blocked_egress` and `scrubbed_response`) map to HTTP Activity (4002) and session lifecycle to Application Lifecycle (6002). Other events, such as `generated`, map to Entity Management (3004). Blocked and denied decisions carry the `security_control` profile with a deny outcome; `injected`, `approval_granted` and `scrubbed_response` carry an allow outcome. The original receipt is preserved under `unmapped.rabbitlock`. [OCSF 1.7.0 source](https://github.com/ocsf/ocsf-schema/tree/v1.7.0)
 
 The integration test uses the OCSF Toolkit against the published schema compiled with the OCSF Schema Compiler. Set `RABBITLOCK_OCSF_SCHEMA` to the compiled schema JSON and `RABBITLOCK_OCSF_TOOLKIT` to the validator executable to run it with `node --test packages/cli/test/receipt-interop.test.mjs`. [OCSF Toolkit](https://github.com/ocsf/ocsf-toolkit) · [OCSF Schema Compiler](https://github.com/ocsf/ocsf-schema-compiler)
 
-## Import native audit events
+## CI runs
 
-Use `rabbitlock receipts ingest --source SOURCE FILE` on a collected log. Pass `-` to read from stdin. Import signs the normalized observation with the local identity, records the source event time, and deduplicates repeated events. The local signature authenticates the imported receipt bytes. Provider logs require their own provenance. The importer omits raw messages, user emails, and arbitrary payloads.
+`ci run` sets `RABBITLOCK_HOME` to a fresh `0700` directory under `RUNNER_TEMP`, so the checkpoint lives there, and signs with a key derived from 32 random bytes generated for the run. The key exists only in the `ci run` process. The agent user can't open the private directory or the receipts directory.
 
-| Source | Accepted input | Evidence retained |
-| --- | --- | --- |
-| `codex` | OTLP JSON log envelope or JSONL envelopes containing `codex.network_proxy.policy_decision` | Network policy decisions from the managed proxy. A local `codex sandbox` 0.172.0 probe returned a policy denial and emitted zero OTLP batches |
-| `docker-sbx` | JSON from `sbx policy log --json` | Cumulative allow and deny snapshots. Use the most recent snapshot per `sourceGroupId` when reporting counts |
-| `cursor` | Admin API audit pages or streamed JSONL messages | Cloud Agent secret lifecycle and load counts |
-| `daytona` | Organization audit API pages or exported audit entry JSON/JSONL | Sandbox, secret, and API key administration and the reported operation status |
+When the agent exits, `ci run` verifies the log against the checkpoint and writes the result (`N signed, chain verified` or the failure) and the signing public key (DER SPKI, unpadded base64url) into the job summary. The Action uploads the log, not the checkpoint.
 
-These sources report policy decisions, snapshots, or administrative actions. Use RabbitLock proxy receipts to establish where a credential was used. [Codex proxy events](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/network-proxy/README.md#otel-audit-events-embeddedmanaged) · [Docker sandbox policy logs](https://docs.docker.com/ai/governance/local/test-monitor/) · [Cursor audit logs](https://cursor.com/docs/enterprise/compliance-and-monitoring) · [Daytona audit logs](https://www.daytona.io/docs/audit-logs/)
+This gives integrity within the run, anchored to a key printed in the job summary. It does not yet allow offline verification of a downloaded artifact: `receipts verify` needs the checkpoint, and there is no command that verifies a log against a given public key. A planned control plane will receive receipts directly from the run.
+
+## Removed
+
+Importing platform audit logs (Codex, Docker Sandboxes, Cursor, Daytona) into the chain, with deduplication, and configuration and drift receipts from the native adapters were removed in 0.5.0 before release. The code is in tag `snapshot-pre-ci-pivot`.
