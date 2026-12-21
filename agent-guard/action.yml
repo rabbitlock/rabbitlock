@@ -31,7 +31,7 @@ inputs:
     description: "With `cloud: true`: mint a short-lived GITHUB_TOKEN for this job with these permissions (for example `contents:read,pull_requests:write`) instead of using the step's."
     default: ""
   github-token:
-    description: Token the guard (not the agent) uses to post and read approval comments on the PR or issue. Needs `pull-requests: write` or `issues: write`.
+    description: "Token the guard (not the agent) uses to post and read approval comments on the PR or issue. Needs `pull-requests: write` or `issues: write`."
     default: ${{ github.token }}
 
 outputs:
