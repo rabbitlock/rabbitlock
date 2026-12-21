@@ -18,6 +18,9 @@ inputs:
   isolation:
     description: "`user` (default): run the agent as an unprivileged user whose network only reaches RabbitLock. `none`: testing only."
     default: user
+  audit:
+    description: "`true`: block nothing the policy would block and record it instead, to generate a policy with `rabbitlock ci policy`. Only on input you trust."
+    default: "false"
   upload-receipts:
     description: Upload the signed receipts as a workflow artifact.
     default: "true"
@@ -52,6 +55,7 @@ runs:
         RL_POLICY: ${{ inputs.policy }}
         RL_ENV: ${{ inputs.env }}
         RL_ISOLATION: ${{ inputs.isolation }}
+        RL_AUDIT: ${{ inputs.audit }}
       run: |
         set -uo pipefail
         dir="$(mktemp -d "$RUNNER_TEMP/rabbitlock-receipts-XXXXXX")"
@@ -59,6 +63,7 @@ runs:
         echo "artifact=rabbitlock-receipts-$GITHUB_JOB-$GITHUB_RUN_ATTEMPT-${dir##*-}" >> "$GITHUB_OUTPUT"
         env_args=()
         for name in $(printf '%s' "$RL_ENV" | tr ',\n' '  '); do env_args+=(--env "$name"); done
+        if [ "$RL_AUDIT" = "true" ]; then env_args+=(--audit); fi
         node "$GITHUB_ACTION_PATH/../packages/cli/bin/rabbitlock.mjs" ci run \
           --policy "$RL_POLICY" --isolation "$RL_ISOLATION" --receipts "$dir/receipts.jsonl" "${env_args[@]}" \
           -- bash -c "$RL_COMMAND"
@@ -71,5 +76,8 @@ runs:
       uses: actions/upload-artifact@v4
       with:
         name: ${{ steps.guard.outputs.artifact }}
-        path: ${{ steps.guard.outputs.receipts }}
+        path: |
+          ${{ steps.guard.outputs.receipts }}
+          ${{ steps.guard.outputs.receipts }}.pub
+          ${{ steps.guard.outputs.receipts }}.checkpoint.json
         if-no-files-found: ignore

@@ -20,9 +20,24 @@ Every use of a secret, every blocked request and every approval decision is appe
 `rabbitlock ci run` writes one log per run, signed with a key created for that run. When the agent exits, it:
 
 - verifies the chain
-- adds a summary to the GitHub job summary: uses allowed and blocked, hosts blocked, approvals denied, values scrubbed from responses, the verification result, the signing public key, and a table of blocked requests
+- writes the run's public key to `<receipts>.pub` and the chain's checkpoint (head hash and count) to `<receipts>.checkpoint.json`
+- adds a summary to the GitHub job summary: uses allowed and blocked, hosts blocked, approvals denied, values scrubbed from responses, the verification result, the signing public key, the checkpoint, and a table of blocked requests
 
-The Action uploads the log as an artifact. See [Reading the results](/guides/github-actions#reading-the-results).
+The Action uploads the log, the key and the checkpoint as an artifact. See [Reading the results](/guides/github-actions#reading-the-results).
+
+### Verifying a downloaded artifact
+
+Anyone with the artifact can check it offline, with the key and checkpoint from the job summary:
+
+```bash
+rabbitlock receipts verify --key MCowBQYDK2VwAyEA… --checkpoint 3f1c… --count 14 receipts.jsonl
+```
+
+It checks every signature against the key and every line's link to the one before, and that the chain ends at the checkpoint after that many receipts. Any edited, removed, added or reordered line fails it. It needs no policy, identity or local checkpoint. Copy the key and checkpoint from the job summary rather than taking them from the artifact: the summary is stored by GitHub separately from the uploaded files.
+
+### Audit mode
+
+In [audit mode](/reference/cli#audit-mode), a request the policy would have blocked is let through and receipted as `audit_would_block`, with `would` (the decision it would have made: `blocked_request` or `blocked_egress`) and `reason`. Connections the agent made are receipted as `allowed_egress`. [`rabbitlock ci policy`](/reference/cli#ci-policy) turns these receipts into a policy.
 
 ## On your laptop
 
@@ -38,5 +53,5 @@ The signing key is derived from your identity. A signed checkpoint in `~/.rabbit
 Field-by-field reference: [Receipt format](/reference/receipt-format).
 
 <Callout>
-Receipts stay where they are written: on your machine, or in the workflow's artifacts. Collecting them across repositories, with retention and search, is on the [roadmap](/roadmap). Verifying a downloaded CI artifact offline isn't supported yet.
+Receipts stay where they are written: on your machine, or in the workflow's artifacts. Collecting them across repositories, with retention and search, is on the [roadmap](/roadmap).
 </Callout>

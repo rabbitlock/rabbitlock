@@ -5,7 +5,7 @@ import net from "node:net";
 import tls from "node:tls";
 
 import { bodyKind, createScrubber, detectInText, detectLocations, substituteBody, substituteSecrets } from "./placeholders.mjs";
-import { egressAllowed, hostMatches, interceptHosts, secretAllowedForHost, secretAllowedForRequest } from "./policy.mjs";
+import { INJECT_LOCATIONS, egressAllowed, hostMatches, interceptHosts, secretAllowedForHost, secretAllowedForRequest } from "./policy.mjs";
 
 const HOP_BY_HOP = new Set([
   "connection",
@@ -128,8 +128,9 @@ function deny(res, status, message) {
  *   the agent sees it.
  *
  * `egress` overrides the policy's egress list (null: any host; []: only the policy's secret hosts).
+ * `recordEgress` also receipts every connection that is let through (`allowed_egress`), as audit mode needs.
  */
-export async function startProxy({ policy, placeholders, values, contextFor, approvalGate, receipt, egress = policy.egress }) {
+export async function startProxy({ policy, placeholders, values, contextFor, approvalGate, receipt, egress = policy.egress, recordEgress = false }) {
   const intercepted = interceptHosts(policy);
   const shouldIntercept = (host) => intercepted.some((pattern) => hostMatches(pattern, host));
   const routing = loadTestRouting();
@@ -137,7 +138,7 @@ export async function startProxy({ policy, placeholders, values, contextFor, app
   const approvals = new Map();
   let closing = false;
 
-  function forward(req, res, { protocol, host, port, url, headers, secrets, passthrough, body, approvalIds }) {
+  function forward(req, res, { protocol, host, port, url, headers, secrets, passthrough, body, approvalIds, locations }) {
     const route = routing.routes.get(host);
     const transport = protocol === "https" ? https : http;
     const where = { host, method: req.method, path: pathWithoutQuery(req.url) };
@@ -171,7 +172,7 @@ export async function startProxy({ policy, placeholders, values, contextFor, app
         }
         res.writeHead(upRes.statusCode ?? 502, responseHeaders);
         if (secrets.length > 0) {
-          receipt({ ...where, secrets, decision: "injected", status: upRes.statusCode, approvalIds, ...(passthrough.length && { passthrough }) });
+          receipt({ ...where, secrets, decision: "injected", status: upRes.statusCode, approvalIds, inject: locations, ...(passthrough.length && { passthrough }) });
         }
         if (!scrub) {
           upRes.pipe(res);
@@ -304,7 +305,8 @@ export async function startProxy({ policy, placeholders, values, contextFor, app
       swapped.headers = { ...swapped.headers, "content-length": String(Buffer.concat(body.chunks).length) };
     }
 
-    forward(req, res, { protocol, host, port, url: swapped.url, headers: swapped.headers, secrets: injected, passthrough, body, approvalIds });
+    const locations = Object.fromEntries(injected.map((name) => [name, INJECT_LOCATIONS.filter((where) => inject[where].includes(name))]));
+    forward(req, res, { protocol, host, port, url: swapped.url, headers: swapped.headers, secrets: injected, passthrough, body, approvalIds, locations });
   }
 
   // Requests arriving inside intercepted TLS tunnels.
@@ -328,6 +330,7 @@ export async function startProxy({ policy, placeholders, values, contextFor, app
       receipt({ decision: "blocked_egress", host, port, method: req.method, path: parsed.pathname });
       return deny(res, 403, `egress to ${host} is not allowed by policy`);
     }
+    if (recordEgress) receipt({ decision: "allowed_egress", host, port, method: req.method, path: parsed.pathname });
     req.url = path;
     handle(req, res, { protocol: "http", host, port }).catch((err) => deny(res, 500, err.message));
   });
@@ -335,6 +338,7 @@ export async function startProxy({ policy, placeholders, values, contextFor, app
   server.on("connect", (req, clientSocket, head) => {
     const { host, port } = parseHostPort(req.url, 443);
     clientSocket.on("error", () => clientSocket.destroy());
+    if (recordEgress && egressAllowed(policy, host, egress)) receipt({ decision: "allowed_egress", host, port, method: "CONNECT" });
 
     if (shouldIntercept(host)) {
       clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");

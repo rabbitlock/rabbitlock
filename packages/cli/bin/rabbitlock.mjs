@@ -24,7 +24,7 @@ import {
 } from "../src/crypto.mjs";
 import { readHidden } from "../src/prompt.mjs";
 import { rabbitlockHome } from "../src/paths.mjs";
-import { POLICY_FILENAME, SECRET_NAME_PATTERN, examplePolicy, findPolicy, loadPolicy, migratePolicy, parsePolicy } from "../src/policy.mjs";
+import { POLICY_FILENAME, SECRET_NAME_PATTERN, examplePolicy, findPolicy, loadPolicy, migratePolicy } from "../src/policy.mjs";
 import { AGENTS_BLOCK, ensureClaudeImport, upsertAgentsBlock } from "../src/agentsmd.mjs";
 import { parseDotenv } from "../src/dotenv.mjs";
 import { cliVersion, collectStatus, formatStatus } from "../src/status.mjs";
@@ -34,6 +34,7 @@ import { createReceiptWriter, readReceipts, verifyReceipts } from "../src/receip
 import { EXPORT_FORMATS, exportReceipts } from "../src/receipt-export.mjs";
 import { runBrokered } from "../src/run.mjs";
 import { runCiGuard } from "../src/ci.mjs";
+import { ciSubcommand, loadCiPolicyText, verifyOffline } from "../src/ci-commands.mjs";
 import { SANDBOX_MODES } from "../src/sandbox.mjs";
 
 const HELP = `rabbitlock - secrets your AI agents can use but can't steal
@@ -65,11 +66,18 @@ Usage:
   rabbitlock policy migrate            Upgrade the policy to version 2
   rabbitlock run [--sandbox auto|on|off] [--quiet] -- CMD...
                                       Run an agent with brokered credentials
-  rabbitlock ci run [--receipts PATH] [--isolation user|none] [--env NAME]... -- CMD...
+  rabbitlock ci run [--receipts PATH] [--isolation user|none] [--env NAME]... [--audit] -- CMD...
                                       CI (Linux runners): run an agent as an unprivileged user whose
                                       network only reaches RabbitLock; secrets come from the environment
+                                      (--audit: block nothing the policy would block, record it instead)
+  rabbitlock ci policy --from-receipts FILE [--policy CURRENT] [--out FILE]
+                                      Write the tightest policy that allows what a recorded run did
+  rabbitlock ci init --agent claude-code|codex|gemini-cli|opencode|aider [--force]
+                                      Write .github/rabbitlock.yml and an example workflow
   rabbitlock receipts [--tail N]      Show recent receipts
   rabbitlock receipts verify          Verify receipt signatures and the log checkpoint
+  rabbitlock receipts verify --key KEY --checkpoint HASH [--count N] FILE
+                                      Verify a downloaded CI receipts artifact offline
   rabbitlock receipts export --format jsonl|otlp|ocsf
                                       Export a verified receipt snapshot to stdout
   rabbitlock ca                       Print the local CA certificate path
@@ -451,7 +459,8 @@ async function main(argv) {
     }
 
     case "ci": {
-      const usage = "Usage: rabbitlock ci run [--policy PATH] [--receipts PATH] [--isolation user|none] [--user NAME] [--env NAME]... [--quiet] -- CMD [ARGS...]";
+      if ((args[0] === "policy" || args[0] === "init") && separator === -1) return ciSubcommand(args, { policyPath });
+      const usage = "Usage: rabbitlock ci run [--policy PATH] [--receipts PATH] [--isolation user|none] [--user NAME] [--env NAME]... [--audit] [--quiet] -- CMD [ARGS...]";
       if (args.shift() !== "run" || separator === -1 || passthrough.length === 0) throw new Error(usage);
       const envNames = [];
       while (args.includes("--env")) {
@@ -463,22 +472,22 @@ async function main(argv) {
       const isolation = takeFlag(args, "--isolation") ?? "user";
       const user = takeFlag(args, "--user");
       const quiet = takeBool(args, "--quiet");
+      const audit = takeBool(args, "--audit");
       if (args.length) throw new Error(`Unexpected arguments: ${args.join(" ")}\n${usage}`);
       // CI policies name the current repository as ${GITHUB_REPOSITORY} so one file works in forks.
       const file = findPolicy(policyPath ?? (fs.existsSync(".github/rabbitlock.yml") ? ".github/rabbitlock.yml" : undefined));
-      const text = fs.readFileSync(file, "utf8");
-      if (text.includes("${GITHUB_REPOSITORY}") && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(process.env.GITHUB_REPOSITORY ?? "")) {
-        throw new Error("The policy uses ${GITHUB_REPOSITORY}, but GITHUB_REPOSITORY is not set to owner/repo.");
-      }
-      const policy = parsePolicy(text.replaceAll("${GITHUB_REPOSITORY}", process.env.GITHUB_REPOSITORY ?? ""), file);
+      const policy = loadCiPolicyText(file);
       const [cmd, ...cmdArgs] = passthrough;
       const { exitCode } = await runCiGuard(policy, cmd, cmdArgs, {
-        isolation, receiptsPath, envNames, quiet, ...(user && { user }),
+        isolation, receiptsPath, envNames, quiet, audit, ...(user && { user }),
       });
       return exitCode;
     }
 
     case "receipts": {
+      if (args[0] === "verify" && (args.includes("--key") || args.includes("--checkpoint")) && separator === -1) {
+        return verifyOffline(args.slice(1));
+      }
       const policy = loadPolicy(policyPath);
       if (args[0] === "export") {
         args.shift();

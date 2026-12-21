@@ -95,7 +95,7 @@ requests:
   - path: /graphql                       # any method on exactly /graphql
 ```
 
-A request that doesn't match gets a `403` and a `blocked_request` receipt. It never reaches the host.
+A request that doesn't match gets a `403` and a `blocked_request` receipt. It never reaches the host. In [audit mode](/reference/cli#audit-mode) (`ci run --audit`) it's let through instead, with an `audit_would_block` receipt whose `would` is `blocked_request`.
 
 ## `inject`
 
@@ -125,13 +125,24 @@ Hosts the agent may reach without a secret, such as a package registry. Same syn
 | `[]` | Only the secrets' hosts | Only the secrets' hosts |
 | `[a, b]` | The secrets' hosts, `a` and `b` | The secrets' hosts, `a` and `b` |
 
-A connection to any other host gets a `403` and a `blocked_egress` receipt. Traffic to an `egress` host is tunneled without inspection, so it can only ever carry placeholders.
+A connection to any other host gets a `403` and a `blocked_egress` receipt. In audit mode it's let through, with an `audit_would_block` receipt whose `would` is `blocked_egress`. Traffic to an `egress` host is tunneled without inspection, so it can only ever carry placeholders.
 
 Only `ci run` backs this with a firewall. On a laptop, `egress` applies to traffic that goes through the proxy; RabbitLock doesn't stop a tool that ignores the proxy settings.
 
+## Generating a policy from a run
+
+Instead of writing `requests` and `egress` by hand, record one run of your workflow in audit mode and generate the tightest policy that allows it:
+
+```bash
+rabbitlock ci run --audit --receipts receipts.jsonl -- <agent command>      # or the Action's audit: "true"
+rabbitlock ci policy --from-receipts receipts.jsonl --policy .github/rabbitlock.yml --out .github/rabbitlock.yml
+```
+
+Audit mode enforces each secret's `hosts` and `inject`, and relaxes `requests`, `approval` and `egress`. The generated policy lists, per secret, the hosts used and one rule per path with the methods used; ids in paths become a `path_prefix` at their parent. Details: [`ci policy`](/reference/cli#ci-policy).
+
 ## `${GITHUB_REPOSITORY}`
 
-`rabbitlock ci run` replaces every `${GITHUB_REPOSITORY}` in the file with the `GITHUB_REPOSITORY` environment variable (`owner/repo`) before parsing it. It stops with an error if the variable is unset or not of that form. Other commands don't expand it.
+`rabbitlock ci run` (and `ci policy --policy`) replaces every `${GITHUB_REPOSITORY}` in the file with the `GITHUB_REPOSITORY` environment variable (`owner/repo`) before parsing it. It stops with an error if the variable is unset or not of that form. Other commands don't expand it.
 
 ## Host matching
 

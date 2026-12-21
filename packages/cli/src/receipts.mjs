@@ -291,3 +291,22 @@ export function readReceipts(filePath, tail) {
   const contents = readIfPresent(filePath);
   return contents ? parseReceiptLines(contents, tail) : [];
 }
+
+/**
+ * Verifies a downloaded receipt log without the writer's local checkpoint: every line must be
+ * signed by `key` (an Ed25519 public key) and chained from the first, and the chain must end at
+ * `head` (SHA-256 hex of the last line) after `count` receipts, when given. CI logs are written
+ * fresh for each run, so a log with an unsigned legacy prefix is rejected.
+ */
+export function verifyReceiptChain(bytes, key, { head, count } = {}) {
+  if (!bytes.length) throw new Error("Receipt log is empty.");
+  const firstEnd = bytes.indexOf(10);
+  const first = parseObject(bytes.subarray(0, firstEnd === -1 ? bytes.length : firstEnd), "receipt at sequence 1");
+  if (first.sequence !== 1 || first.previousHash !== null || typeof first.logId !== "string") {
+    throw new Error("Receipt log does not start at sequence 1: lines are missing or it has an unsigned prefix.");
+  }
+  const last = scanRecords(bytes, first.logId, { hash: null, sequence: 0, size: 0, length: 0 }, key);
+  if (head !== undefined && last.hash !== head) throw new Error("Receipt log head differs from the checkpoint: lines were added, removed or changed.");
+  if (count !== undefined && last.sequence !== count) throw new Error(`Receipt log has ${last.sequence} receipts, the checkpoint says ${count}.`);
+  return { count: last.sequence, head: last.hash, logId: first.logId };
+}

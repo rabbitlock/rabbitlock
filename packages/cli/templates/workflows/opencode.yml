@@ -1,0 +1,43 @@
+# OpenCode reviews pull requests under RabbitLock. Written by `rabbitlock ci init --agent opencode`.
+# The agent holds placeholders; RabbitLock swaps in the real values only for the requests that
+# .github/rabbitlock.yml allows and blocks every other host. The job summary lists what was used
+# and what was blocked.
+#
+# To fit the policy to what this workflow really does: set `audit: "true"` below, run it once,
+# download the receipts artifact, run
+#   rabbitlock ci policy --from-receipts receipts.jsonl --policy .github/rabbitlock.yml --out .github/rabbitlock.yml
+# review the result, and remove `audit` again. Audit mode blocks nothing the policy would block,
+# so run it only on input you trust (for example from workflow_dispatch), not on untrusted PRs.
+name: OpenCode review (RabbitLock)
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number to review
+        required: true
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+jobs:
+  review:
+    # Pull requests from forks get no repository secrets, so the guard couldn't start there.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false   # required: RabbitLock gives git the token's placeholder instead
+      - run: npm install -g opencode-ai
+      - uses: rabbitlock/rabbitlock/agent-guard@v0
+        env:                           # secrets go here; the agent only ever sees placeholders
+          GITHUB_TOKEN: ${{ github.token }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}   # or the key of the provider you use (see .github/rabbitlock.yml)
+          OPENCODE_DISABLE_MODELS_FETCH: "1"
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr }}
+        with:
+          # audit: "true"
+          env: PR_NUMBER, OPENCODE_DISABLE_MODELS_FETCH
+          command: >-
+            opencode run "Review pull request #$PR_NUMBER in $GITHUB_REPOSITORY. Read it with the GitHub REST API (gh api repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER and its /files), then post one comment with gh api repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments -f body=..."

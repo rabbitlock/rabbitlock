@@ -12,6 +12,7 @@ Global option: `--policy PATH` uses a specific policy file. Without it, RabbitLo
 | Command | Where |
 | --- | --- |
 | [`ci run`](#ci-run) | CI runners (Linux) |
+| [`ci policy`](#ci-policy), [`ci init`](#ci-init) | Anywhere: they write files for your repository |
 | [`run`](#run), [`init`](#init), [`set`](#set-name), [`import`](#import-file), [`status`](#status), [`key`](#key), [`team`](#team), [`policy migrate`](#policy-migrate), [`ca`](#ca) | Your laptop |
 | [`receipts`](#receipts) | Both: reads the receipts of the policy's project |
 
@@ -19,7 +20,7 @@ Global option: `--policy PATH` uses a specific policy file. Without it, RabbitLo
 
 ```bash
 rabbitlock ci run [--policy PATH] [--receipts PATH] [--isolation user|none] [--user NAME] \
-  [--env NAME]... [--quiet] -- <command> [args...]
+  [--env NAME]... [--audit] [--quiet] -- <command> [args...]
 ```
 
 Runs an AI agent on a CI runner with secrets it can use but can't steal. The [GitHub Action](/guides/github-actions) wraps it. How it works: [CI isolation](/concepts/ci-isolation).
@@ -31,18 +32,57 @@ Runs an AI agent on a CI runner with secrets it can use but can't steal. The [Gi
 | `--isolation` | `user` | `user`: run the agent as an unprivileged user whose network only reaches the proxy. `none`: run it as the current user with no firewall, for testing only |
 | `--user` | `rabbitlock-agent` | The agent user. Created if it doesn't exist; refused if it has sudo rights or is in a privileged group |
 | `--env NAME` | none | Pass a non-secret variable to the agent. Repeat it, or separate names with commas. `ACTIONS_*`, `INPUT_*`, `RABBITLOCK_*`, `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_OUTPUT`, `GITHUB_STATE`, `GITHUB_STEP_SUMMARY` and `GITHUB_EVENT_PATH` are refused |
+| `--audit` | off | Audit mode: block nothing the policy would block, and record it instead. See [Audit mode](#audit-mode) |
 | `--quiet` | off | Don't print the start line and summary to standard error |
 
 The `--` and a command are required.
 
 - **Secrets** are read from `ci run`'s own environment, one per name in the policy. A missing one is an error. The agent gets placeholders.
-- **Requirements** with `--isolation user`: Linux; root or passwordless sudo; `iptables`, `ip6tables`, `setfacl` and `useradd`.
+- **Requirements** with `--isolation user`: Linux; root, or passwordless sudo; `iptables` with the owner match; `ip6tables` unless IPv6 is disabled; `setfacl`; `useradd` or BusyBox `adduser`. In a container, the `NET_ADMIN` capability. Details: [Self-hosted runners](/guides/self-hosted-runners).
 - **Refuses to start** if `.git/config` holds a persisted checkout credential, or a workspace file contains a real secret value.
 - **`egress`** unset in the policy means only the secrets' hosts are reachable.
 - **Approvals** (`approval: once` or `every`) are denied, with reason `no_approver_in_ci`.
-- **Afterwards** it verifies the receipt chain and appends a summary to `$GITHUB_STEP_SUMMARY` (if set) and standard error.
+- **Before the agent starts**, it removes what a crashed earlier run may have left on a persistent runner: processes of the agent user, and RabbitLock firewall chains.
+- **Afterwards** it kills any process the agent left running, removes the firewall rules and the agent's workspace ACLs, deletes the agent's per-run `HOME`, verifies the receipt chain, writes `<receipts>.pub` and `<receipts>.checkpoint.json` next to the receipts, and appends a summary to `$GITHUB_STEP_SUMMARY` (if set) and standard error. The summary includes the signing public key and the checkpoint, for [offline verification](#receipts).
 
 It exits with the agent's exit code, and forwards `SIGINT` and `SIGTERM` to the agent.
+
+### Audit mode
+
+`--audit` runs the agent with the same isolation, placeholders and response scrubbing, but lets through what the policy would block:
+
+- each secret is swapped in on its policy `hosts` for any method and path
+- the agent may connect to any host
+- approvals aren't asked for
+
+What still holds: a real value goes only to its secret's `hosts` (a placeholder sent anywhere else is blocked with `blocked_host`), only over HTTPS, and only in the locations its `inject` allows, so a placeholder the agent writes into a comment body stays a placeholder. Each request the policy would have blocked gets an `audit_would_block` receipt, with `would` (the decision it would have made) and `reason`. The job summary says the run was in audit mode and lists those requests. The persisted-credential and workspace checks still run.
+
+Use the receipts with [`ci policy`](#ci-policy). Run audit mode only on input you trust, for example a `workflow_dispatch` run on your own branch: it doesn't stop a prompt-injected agent from misusing the secrets on their hosts.
+
+## `ci policy`
+
+```bash
+rabbitlock ci policy --from-receipts FILE [--policy CURRENT] [--out FILE]
+```
+
+Writes the tightest version 2 policy that allows what a recorded run did, to standard output or `--out`. Record the run with [`ci run --audit`](#audit-mode).
+
+- **`hosts`**: per secret, the hosts it was used on.
+- **`requests`**: one rule per path, with the exact methods used. A path segment that looks like an id (a number, a hex string of 7 or more characters with a digit, a UUID) makes the rule a `path_prefix` at its parent: `POST /repos/o/r/issues/12/comments` becomes `methods: [POST]`, `path_prefix: /repos/${GITHUB_REPOSITORY}/issues`. A rule that another rule already covers is dropped.
+- **`inject`**: only the locations used. Omitted when that's just `header`.
+- **`egress`**: hosts reached without a secret.
+- **`${GITHUB_REPOSITORY}`**: when `GITHUB_REPOSITORY` is set, paths that contain it are written with `${GITHUB_REPOSITORY}`.
+- **`--policy CURRENT`**: the policy the run used. The new one keeps its `approval` settings, and secrets it lists that the run didn't use are reported and left out.
+
+It warns when the receipts don't come from an audit run: requests a guarded run blocked aren't in them, and neither are hosts reached without a secret. Review the result, then run the agent once more under it.
+
+## `ci init`
+
+```bash
+rabbitlock ci init --agent claude-code|codex|gemini-cli|opencode|aider [--force]
+```
+
+Writes a starting policy to `.github/rabbitlock.yml` and an example workflow to `.github/workflows/rabbitlock-<agent>.yml`, in the current directory. If either file exists, it writes nothing and stops, unless you pass `--force`. The templates are listed in the [GitHub Actions guide](/guides/github-actions#start-from-a-template).
 
 ## `init`
 
@@ -196,11 +236,13 @@ The command fails before launching if the policy names a secret that isn't store
 ```bash
 rabbitlock receipts [--tail N]                       # default 20
 rabbitlock receipts verify
+rabbitlock receipts verify --key KEY --checkpoint HASH [--count N] FILE
 rabbitlock receipts export --format jsonl|otlp|ocsf
 ```
 
 - **`receipts`** prints recent receipts: time, decision, secrets, request, status and approval. See [Receipt format](/reference/receipt-format).
 - **`verify`** checks every signature and the hash chain against the signed checkpoint in `~/.rabbitlock/receipt-checkpoints/`. It detects edited, deleted, reordered and truncated entries. It exits `1` on a failure or when there are no signed receipts. Unsigned receipts written before 0.5.0 are reported as a legacy prefix.
+- **`verify --key KEY --checkpoint HASH FILE`** verifies a downloaded CI receipts artifact offline, without a policy or local checkpoint. `KEY` is the run's Ed25519 public key (base64 or base64url, as the job summary prints it) or a file holding it, such as `receipts.jsonl.pub`. `HASH` is the checkpoint's head hash from the job summary, or a `receipts.jsonl.checkpoint.json` file. `--count N` also checks the number of receipts. It fails if any line was edited, removed, added or reordered. Take the key and checkpoint from the job summary rather than from the artifact, so the check doesn't rely on files that travel with the log.
 - **`export`** verifies a snapshot and writes it to standard output: `jsonl` (the original lines), `otlp` (an OpenTelemetry logs request, protobuf JSON) or `ocsf` (OCSF 1.7.0 events, one per line). Don't redirect it into the receipt file itself.
 
 None of these needs your passphrase. In CI, the receipts are verified by `ci run` itself and summarized in the job summary.

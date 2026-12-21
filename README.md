@@ -73,7 +73,7 @@ The Action runs `rabbitlock ci run`, which:
 
 ## Limits
 
-- Linux runners with root or passwordless sudo, `iptables`, `ip6tables` and `setfacl`. GitHub-hosted Ubuntu runners have them; the Action installs `acl` if `setfacl` is missing.
+- Linux runners with root or passwordless sudo, `iptables` and `setfacl` (and `NET_ADMIN` in containers). GitHub-hosted Ubuntu runners have them; the Action installs `acl` if `setfacl` is missing. Self-hosted runners, containers and Actions Runner Controller: see the [self-hosted runners guide](https://rabbitlock.com/docs/guides/self-hosted-runners).
 - HTTP/1.1 only. HTTP/2 and WebSocket traffic to the secrets' hosts is not intercepted.
 - Response scrubbing needs uncompressed responses. RabbitLock asks for them; a server that compresses anyway is not scrubbed.
 - Files the runner user made world-readable outside the workspace can be read by the agent.

@@ -1,0 +1,123 @@
+---
+title: Self-hosted runners
+description: Run the agent guard on your own Linux runners, in containers and on Kubernetes with Actions Runner Controller. Requirements, setup, and ephemeral versus persistent runners.
+---
+
+The agent guard works on self-hosted Linux runners as well as GitHub's. It needs the same things on both: a separate user for the agent, a firewall rule for that user, and ACLs on the workspace. This page says what that takes on your own machines, VMs, containers and Kubernetes pods. How the isolation works: [CI isolation](/concepts/ci-isolation).
+
+## Requirements
+
+| Need | Why | How |
+| --- | --- | --- |
+| Linux | The isolation uses Linux users, iptables and ACLs | macOS and Windows runners aren't supported |
+| Root, or passwordless sudo | To create the agent user, add firewall rules and set ACLs | Run the runner as root (common in containers), or give its user `NOPASSWD` sudo |
+| `iptables` with the owner match | The firewall matches the agent's uid (`-m owner --uid-owner`) | Package `iptables`. The kernel needs `xt_owner`, which standard kernels have |
+| `ip6tables` | To reject the agent's IPv6 traffic | Package `iptables` (Debian, Ubuntu, RHEL) or `ip6tables` (Alpine). Not needed when IPv6 is disabled |
+| `setfacl` | To give the agent user the workspace and deny it RabbitLock's files | Package `acl` |
+| `useradd`, or BusyBox `adduser` | To create the agent user `rabbitlock-agent` | Present on most images. Alpine's BusyBox `adduser` works |
+| The `NET_ADMIN` capability, in a container | iptables needs it | See [Containers and Kubernetes](#containers-and-kubernetes) |
+| Node.js 20 or newer on `PATH` | The guard is a Node.js program | A system package, or `actions/setup-node` |
+| `bash` | The Action's steps use `shell: bash` | Alpine: `apk add bash` |
+
+Install them:
+
+```bash
+# Debian, Ubuntu
+sudo apt-get install -y iptables acl
+# RHEL, Fedora, Rocky, Alma
+sudo dnf install -y iptables acl
+# Alpine
+apk add iptables ip6tables acl bash
+```
+
+The Action installs `acl` with `apt-get` if `setfacl` is missing; on other distributions install it in the image.
+
+Install the agent itself where other users can run it, for example with `npm install -g` into `/usr/local`. The agent runs as `rabbitlock-agent`, not as the runner user, so it can't run tools from the runner user's home.
+
+When something is missing, `ci run` stops before the agent starts and says what to install or change.
+
+## What `ci run` does on the runner
+
+- **Root or sudo.** Running as root, it starts the agent directly as the agent user (dropping groups, then uid), so it needs neither `sudo` nor `runuser`. As a non-root user, it uses `sudo -n` for its own setup and `sudo -n -u rabbitlock-agent` for the agent.
+- **The agent user.** It creates `rabbitlock-agent` with `useradd`, or with BusyBox `adduser` where `useradd` doesn't exist. If the user already exists, it's reused only if it's unprivileged: not uid or gid 0, not in `sudo`, `admin`, `wheel`, `docker`, `root`, `adm`, `lxd`, `disk` or `shadow`, and without sudo rights. Otherwise `ci run` stops. Use another name with `ci run --user`.
+- **IPv6.** It adds `ip6tables` rules that reject all of the agent's IPv6 traffic. If `ip6tables` isn't installed, it skips them only when IPv6 is really disabled: `/proc/sys/net/ipv6/conf/all/disable_ipv6` is `1`, or `/proc/net/if_inet6` doesn't exist. Otherwise it stops and asks for `ip6tables`.
+- **Firewall errors.** If iptables can't change the firewall (no `NET_ADMIN`), or can't match by user (no `xt_owner`), it stops with the fix.
+
+## Containers and Kubernetes
+
+A container's root can't change the firewall without the `NET_ADMIN` capability. Without it, `ci run` stops with:
+
+```text
+iptables can't change the firewall here (… Permission denied (you must be root)). The runner is probably a
+container without the NET_ADMIN capability. …
+```
+
+`NET_ADMIN` in a container applies to the container's own network namespace: the rules RabbitLock adds affect only that container, not the host.
+
+### Docker
+
+```bash
+docker run --cap-add NET_ADMIN … your-runner-image
+```
+
+If a job uses `container:`, the steps run in that container, so it needs the capability too:
+
+```yaml
+jobs:
+  review:
+    runs-on: self-hosted
+    container:
+      image: node:24-bookworm
+      options: --cap-add NET_ADMIN
+```
+
+### Actions Runner Controller
+
+With [Actions Runner Controller](https://github.com/actions/actions-runner-controller) runner scale sets, add the capability to the runner container in the Helm values, and use an image with `iptables` and `acl`:
+
+```dockerfile title="Dockerfile"
+FROM ghcr.io/actions/actions-runner:latest
+USER root
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends iptables acl \
+ && rm -rf /var/lib/apt/lists/*
+USER runner
+```
+
+```yaml title="values.yaml (gha-runner-scale-set)"
+template:
+  spec:
+    containers:
+      - name: runner
+        image: ghcr.io/your-org/actions-runner-rabbitlock:latest
+        command: ["/home/runner/run.sh"]
+        securityContext:
+          capabilities:
+            add: ["NET_ADMIN"]
+          # sudo needs privilege escalation; don't set allowPrivilegeEscalation: false
+```
+
+The runner image's `runner` user has passwordless sudo, which `ci run` uses. If your pod security settings forbid privilege escalation, sudo can't work. Run the runner container as root instead (`runAsUser: 0`); `ci run` then needs no sudo.
+
+With ARC's Kubernetes container mode, job containers run in separate pods; give those pods `NET_ADMIN` too, with a container hook pod template.
+
+## Ephemeral and persistent runners
+
+**Use ephemeral runners** where you can: one job per runner, then the machine, VM or pod is thrown away. GitHub-hosted runners and ARC's scale sets are ephemeral. Nothing an agent did can reach a later job.
+
+On a **persistent runner** (one that runs job after job on the same machine), `ci run` cleans up so one job's agent can't reach the next job:
+
+- **Before the agent starts**, it kills any process still running as the agent user, and removes RabbitLock firewall chains left by an earlier run that crashed before its cleanup. It says so on standard error.
+- **Each run gets a fresh `HOME`** for the agent user, created for the run and deleted afterwards. Shell startup files, git config and tool settings an earlier agent wrote don't carry over.
+- **After the agent exits**, it kills every process the agent left running, removes the firewall rules, gives the workspace back to the runner user and removes the agent user's ACLs from it.
+
+What it doesn't clean up:
+
+- **World-readable files outside the workspace.** A previous job, or the runner user, may have left files in `/tmp` or elsewhere that any user can read. The agent user can read them too.
+- **The agent user itself** stays, so later runs reuse it.
+
+**Several runners on one host** share its users and its firewall. Two concurrent runs with the same agent user would interfere, so a second run on the same host stops with `Another RabbitLock run on this host … is using the agent user`. Run one runner per machine, VM or container (each container has its own users and firewall), or give each runner its own agent user with `rabbitlock ci run --user`.
+
+## Testing a runner image
+
+RabbitLock's own tests run the isolation checks in containers like these. To try your image the same way, run a job with the [attack demo](https://github.com/rabbitlock/rabbitlock/tree/main/examples/ci-attack-demo): under RabbitLock, `attack.mjs` should find only placeholders, and its attempts to use sudo, DNS, direct connections and other hosts should fail.

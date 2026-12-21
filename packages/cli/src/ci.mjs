@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -6,8 +6,14 @@ import path from "node:path";
 
 import { createApprovalGate } from "./approval.mjs";
 import { createContextFactory, loadLocalCA } from "./ca.mjs";
+import { auditPolicy, auditReceipts } from "./ci-audit.mjs";
+import {
+  asAgent, claimAgentUser, cleanupStale, ensureAgentUser, exec, firewallCommands, firewallError, freshHome, grantWorkspace,
+  killProcessesOf, preflight, revokeWorkspace,
+} from "./ci-host.mjs";
 import { makePlaceholders } from "./placeholders.mjs";
 import { startProxy } from "./proxy.mjs";
+import { writeCheckpointFiles } from "./receipt-offline.mjs";
 import { createReceiptWriter, readReceipts, verifyReceipts } from "./receipts.mjs";
 import { deriveEd25519, exportSigningPublicKey } from "./signing.mjs";
 
@@ -92,26 +98,7 @@ export function buildCiEnv(parentEnv, { names = [], placeholders, values, proxyU
   return env;
 }
 
-/** iptables commands: the agent's uid may only open TCP connections to the proxy on loopback. */
-export function firewallCommands(uid, port, chain) {
-  const v4 = [
-    ["iptables", "-w", "-N", chain],
-    ["iptables", "-w", "-A", chain, "-o", "lo", "-d", "127.0.0.1", "-p", "tcp", "--dport", String(port), "-j", "ACCEPT"],
-    ["iptables", "-w", "-A", chain, "-j", "REJECT"],
-    ["iptables", "-w", "-I", "OUTPUT", "1", "-m", "owner", "--uid-owner", String(uid), "-j", chain],
-  ];
-  const v6 = [
-    ["ip6tables", "-w", "-N", chain],
-    ["ip6tables", "-w", "-A", chain, "-j", "REJECT"],
-    ["ip6tables", "-w", "-I", "OUTPUT", "1", "-m", "owner", "--uid-owner", String(uid), "-j", chain],
-  ];
-  const teardown = (tool) => [
-    [tool, "-w", "-D", "OUTPUT", "-m", "owner", "--uid-owner", String(uid), "-j", chain],
-    [tool, "-w", "-F", chain],
-    [tool, "-w", "-X", chain],
-  ];
-  return { setup: [...v4, ...v6], teardown: [...teardown("iptables"), ...teardown("ip6tables")] };
-}
+export { firewallCommands };
 
 const SKIP_DIRS = new Set(["node_modules", ".git"]);
 const MAX_SCAN_FILES = 20000;
@@ -177,51 +164,6 @@ export function persistedGitCredentials(root) {
   return /extraheader/i.test(text) || /^\s*\[includeIf\b/im.test(text);
 }
 
-function privileged() {
-  return process.getuid?.() === 0 ? [] : ["sudo", "-n"];
-}
-
-function exec(argv, { allowFail = false } = {}) {
-  const [cmd, ...args] = [...privileged(), ...argv];
-  const result = spawnSync(cmd, args, { encoding: "utf8" });
-  if (result.status !== 0 && !allowFail) {
-    throw new Error(`\`${argv.join(" ")}\` failed: ${(result.stderr || result.error?.message || "").trim()}`);
-  }
-  return result;
-}
-
-function have(tool) {
-  return spawnSync("sh", ["-c", `command -v ${tool}`], { stdio: "ignore" }).status === 0;
-}
-
-function ensureAgentUser(user) {
-  if (spawnSync("id", ["-u", user], { stdio: "ignore" }).status !== 0) {
-    exec(["useradd", "--create-home", "--shell", "/bin/bash", user]);
-  }
-  const uid = Number(spawnSync("id", ["-u", user], { encoding: "utf8" }).stdout.trim());
-  const groups = spawnSync("id", ["-nG", user], { encoding: "utf8" }).stdout.trim().split(/\s+/);
-  const risky = groups.filter((group) => ["sudo", "admin", "wheel", "docker", "root", "adm", "lxd"].includes(group));
-  if (risky.length) throw new Error(`${user} is in privileged group(s) ${risky.join(", ")}. Use a dedicated user.`);
-  if (have("sudo")) {
-    const listed = spawnSync("sudo", ["-n", "-l", "-U", user], { encoding: "utf8" });
-    if (/may run the following/i.test(listed.stdout ?? "")) throw new Error(`${user} has sudo rights. Use a dedicated user without them.`);
-  }
-  const home = spawnSync("sh", ["-c", `getent passwd ${user} | cut -d: -f6`], { encoding: "utf8" }).stdout.trim() || `/home/${user}`;
-  return { uid, home };
-}
-
-/** Gives the agent user the workspace (and passage to it) and denies it RabbitLock's and the runner's private dirs. */
-function grantWorkspace(user, workspace, denied) {
-  const owner = process.getuid();
-  for (let dir = path.dirname(workspace); dir !== path.dirname(dir); dir = path.dirname(dir)) {
-    exec(["setfacl", "-m", `u:${user}:--x`, dir]);
-  }
-  exec(["setfacl", "-R", "-m", `u:${user}:rwX,d:u:${user}:rwX,d:u:${owner}:rwX`, workspace]);
-  for (const dir of denied) {
-    if (fs.existsSync(dir)) exec(["setfacl", "-m", `u:${user}:---`, dir]);
-  }
-}
-
 function countBy(entries, decision) {
   return entries.filter((entry) => entry.decision === decision).length;
 }
@@ -231,7 +173,7 @@ function cell(value) {
 }
 
 /** Markdown for the GitHub job summary. */
-export function summarize(entries, { command: fullCommand, isolation, user, exitCode, verified, signingKey, receiptsPath }) {
+export function summarize(entries, { command: fullCommand, isolation, user, exitCode, verified, signingKey, receiptsPath, audit = false, checkpoint = null }) {
   const command = fullCommand.length > 100 ? `${fullCommand.slice(0, 99)}…` : fullCommand;
   const blocked = entries.filter((entry) => entry.decision.startsWith("blocked_") || entry.decision === "denied_approval");
   const lines = [
@@ -251,8 +193,10 @@ export function summarize(entries, { command: fullCommand, isolation, user, exit
     `| Real values removed from responses | ${countBy(entries, "scrubbed_response")} |`,
     `| Receipts | ${verified} |`,
     `| Receipt signing key | \`${signingKey}\` |`,
+    ...(checkpoint ? [`| Receipt checkpoint | \`${checkpoint.head}\` (${checkpoint.count} receipts) |`] : []),
     "",
   ];
+  if (audit) auditSummary(lines, entries);
   if (blocked.length) {
     lines.push(
       `<details${blocked.length <= 10 ? " open" : ""}><summary>${blocked.length} blocked request(s)</summary>`,
@@ -267,7 +211,28 @@ export function summarize(entries, { command: fullCommand, isolation, user, exit
     );
   }
   lines.push(`Receipts: \`${receiptsPath}\``, "");
+  if (checkpoint) {
+    const file = path.basename(receiptsPath);
+    lines.push(`Verify the downloaded artifact: \`rabbitlock receipts verify --key ${signingKey} --checkpoint ${checkpoint.head} --count ${checkpoint.count} ${file}\``, "");
+  }
   return lines.join("\n");
+}
+
+/** Audit mode: say that nothing was blocked, and list what the policy would have blocked. */
+function auditSummary(lines, entries) {
+  const would = entries.filter((entry) => entry.decision === "audit_would_block");
+  lines.splice(2, 0,
+    "**Audit mode.** Requests the policy would block were let through and recorded, so each secret was used on its hosts with any method and path, and the agent could reach any host. Real values still went only to each secret's hosts. Generate a policy from this run with `rabbitlock ci policy --from-receipts`.",
+    "");
+  lines.push(`**${would.length} request(s) the policy would have blocked.**`, "");
+  if (!would.length) return;
+  lines.push(
+    "| Would be | Secret | Request | Reason |",
+    "|---|---|---|---|",
+    ...would.slice(0, 50).map((entry) => `| ${cell(entry.would)} | ${cell((entry.secrets ?? []).join(", "))} | ${cell([entry.method, `${entry.host ?? ""}${entry.path ?? (entry.port ? `:${entry.port}` : "")}`].filter(Boolean).join(" "))} | ${cell(entry.reason)} |`),
+    ...(would.length > 50 ? [`| … | | ${would.length - 50} more in the receipts | |`] : []),
+    "",
+  );
 }
 
 function shareFile(source, dir, name) {
@@ -279,18 +244,10 @@ function shareFile(source, dir, name) {
 
 export async function runCiGuard(policy, command, args, {
   isolation = "user", receiptsPath, summaryPath = process.env.GITHUB_STEP_SUMMARY, envNames = [],
-  user = AGENT_USER, cwd = process.cwd(), quiet = false,
+  user = AGENT_USER, cwd = process.cwd(), quiet = false, audit = false,
 } = {}) {
   if (!ISOLATION_MODES.includes(isolation)) throw new Error(`--isolation must be ${ISOLATION_MODES.join(" or ")}`);
-  if (isolation === "user") {
-    if (process.platform !== "linux") throw new Error("ci run isolation needs a Linux runner. Use --isolation none only for testing.");
-    if (privileged().length && spawnSync("sudo", ["-n", "true"], { stdio: "ignore" }).status !== 0) {
-      throw new Error("ci run needs root or passwordless sudo to create the agent user and its firewall rules.");
-    }
-    for (const tool of ["iptables", "ip6tables", "setfacl", "useradd"]) {
-      if (!have(tool)) throw new Error(`ci run needs \`${tool}\`.${tool === "setfacl" ? " Install the acl package." : ""}`);
-    }
-  }
+  const host = isolation === "user" ? preflight(user) : null;
   const badEnv = envNames.filter((name) => isForbiddenEnv(name) || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name));
   if (badEnv.length) throw new Error(`--env cannot pass ${badEnv.join(", ")}.`);
 
@@ -331,34 +288,49 @@ export async function runCiGuard(policy, command, args, {
 
   const session = randomUUID();
   const placeholders = makePlaceholders(names);
-  const receipt = createReceiptWriter(receipts, session, values, seed);
+  const writeReceipt = createReceiptWriter(receipts, session, values, seed);
+  // Audit mode: the proxy enforces hosts and inject only; the receipts say what the policy would have blocked.
+  const receipt = audit ? auditReceipts(policy, placeholders, writeReceipt) : writeReceipt;
+  const enforced = audit ? auditPolicy(policy) : policy;
   const noApprover = () => ({ channel: "ci", result: "deny", reason: "no_approver_in_ci" });
   const proxy = await startProxy({
-    policy,
+    policy: enforced,
     placeholders,
     values,
     contextFor: createContextFactory(loaded),
-    approvalGate: createApprovalGate(policy, noApprover, { channel: "ci", record: receipt }),
+    approvalGate: createApprovalGate(enforced, noApprover, { channel: "ci", record: receipt }),
     receipt,
-    egress: policy.egress ?? [],
+    egress: audit ? null : policy.egress ?? [],
+    recordEgress: audit,
   });
   const port = Number(new URL(proxy.url).port);
 
   let agent = { uid: process.getuid?.(), home: os.homedir() };
+  let agentHome = null;
+  let release = () => {};
   let teardown = [];
   const cleanup = () => {
-    for (const argv of teardown.reverse()) exec(argv, { allowFail: true });
+    // In order: the OUTPUT jump first, then the chain can be flushed and deleted.
+    for (const argv of teardown) exec(argv, { allowFail: true });
     teardown = [];
   };
   const commandLine = [command, ...args].join(" ");
   let exitCode = 1;
   try {
     if (isolation === "user") {
+      release = claimAgentUser(user);
       agent = ensureAgentUser(user);
+      const cleaned = cleanupStale(agent.uid, host);
+      if (cleaned.length && !quiet) process.stderr.write(`rabbitlock: removed what an earlier run left behind: ${cleaned.join(", ")}\n`);
       grantWorkspace(user, workspace, [privateDir, runnerTemp === os.tmpdir() ? null : runnerTemp, path.dirname(receipts)].filter(Boolean));
-      const rules = firewallCommands(agent.uid, port, `RL${session.replace(/-/g, "").slice(0, 10)}`);
+      agentHome = freshHome(user, agent, os.tmpdir());
+      agent = { ...agent, home: agentHome };
+      const rules = firewallCommands(agent.uid, port, `RL${session.replace(/-/g, "").slice(0, 10)}`, host);
       teardown = rules.teardown;
-      for (const argv of rules.setup) exec(argv);
+      for (const argv of rules.setup) {
+        const result = exec(argv, { allowFail: true });
+        if (result.status !== 0) throw new Error(firewallError(result.stderr || result.error?.message || ""));
+      }
     } else if (!quiet) {
       process.stderr.write("rabbitlock: WARNING: --isolation none: the agent runs as this user and could bypass the proxy. Use only for testing.\n");
     }
@@ -367,17 +339,14 @@ export async function runCiGuard(policy, command, args, {
       names: envNames, placeholders, values, proxyUrl: proxy.url, ca, home: agent.home,
       user: isolation === "user" ? user : os.userInfo().username, eventPath, session, isolation,
     });
-    receipt({ decision: "session_start", secrets: names, command, sandbox: isolation === "user" ? "ci-user" : "none", approvalChannel: "ci" });
+    receipt({ decision: "session_start", secrets: names, command, sandbox: isolation === "user" ? "ci-user" : "none", approvalChannel: "ci", ...(audit && { audit: true }) });
     if (!quiet) {
-      process.stderr.write(`rabbitlock: guarding \`${commandLine}\` (isolation: ${isolation}) with ${names.length} secret(s) [${names.join(", ")}]\n`);
+      process.stderr.write(`rabbitlock: guarding \`${commandLine}\` (isolation: ${isolation}${audit ? ", AUDIT MODE: nothing the policy would block is blocked" : ""}) with ${names.length} secret(s) [${names.join(", ")}]\n`);
     }
 
-    const argv = isolation === "user"
-      ? [...(have("sudo") ? ["sudo", "-n", "-u", user, "--"] : ["runuser", "-u", user, "--"]),
-        "/usr/bin/env", "-i", ...Object.entries(env).map(([k, v]) => `${k}=${v}`), command, ...args]
-      : [command, ...args];
+    const { argv, options } = isolation === "user" ? asAgent(user, agent, env, command, args) : { argv: [command, ...args], options: { env } };
     exitCode = await new Promise((resolve, reject) => {
-      const child = spawn(argv[0], argv.slice(1), { cwd: workspace, stdio: "inherit", env: isolation === "user" ? {} : env });
+      const child = spawn(argv[0], argv.slice(1), { cwd: workspace, stdio: "inherit", ...options });
       const forward = (signal) => child.kill(signal);
       process.on("SIGINT", forward);
       process.on("SIGTERM", forward);
@@ -390,24 +359,36 @@ export async function runCiGuard(policy, command, args, {
     });
     receipt({ decision: "session_end", exitCode });
   } finally {
+    // Nothing the agent started may outlive the run: on a persistent runner it could read the next job.
+    if (isolation === "user" && agent.uid !== process.getuid?.()) killProcessesOf(agent.uid);
     cleanup();
     await proxy.close();
     if (isolation === "user") {
       exec(["chown", "-R", `${process.getuid()}:${process.getgid()}`, workspace], { allowFail: true });
+      revokeWorkspace(user, workspace);
+      if (agentHome) exec(["rm", "-rf", agentHome], { allowFail: true });
+      release();
     }
     fs.rmSync(shareDir, { recursive: true, force: true });
   }
 
   let verified;
+  let checkpoint = null;
   try {
     const { signed } = verifyReceipts(receipts);
     verified = `${signed} signed, chain verified`;
   } catch (err) {
     verified = `verification FAILED: ${err.message}`;
   }
+  try {
+    // For offline verification of the artifact: the public key and the chain's head, next to the log.
+    if (verified.endsWith("chain verified")) checkpoint = writeCheckpointFiles(receipts, signingKey);
+  } catch (err) {
+    if (!quiet) process.stderr.write(`rabbitlock: could not write the receipt checkpoint files: ${err.message}\n`);
+  }
   const entries = readReceipts(receipts).filter((entry) => entry.session === session);
-  const summary = summarize(entries, { command: commandLine, isolation, user, exitCode, verified, signingKey, receiptsPath: receipts });
+  const summary = summarize(entries, { command: commandLine, isolation, user, exitCode, verified, signingKey, receiptsPath: receipts, audit, checkpoint });
   if (summaryPath) fs.appendFileSync(summaryPath, `${summary}\n`);
   if (!quiet) process.stderr.write(`${summary}\n`);
-  return { exitCode, receipts, entries, verified, signingKey };
+  return { exitCode, receipts, entries, verified, signingKey, checkpoint };
 }

@@ -2,8 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 
+import { passwdEntry, processesOf } from "../src/ci-host.mjs";
 import { readReceipts } from "../src/receipts.mjs";
 import { ATTACK_ENV, CLI, REAL_TOKEN, attackResult, ciEnv, makeWorkspace, run, startFakeGitHub, tmpRoot } from "./ci-helpers.mjs";
 
@@ -11,6 +12,10 @@ import { ATTACK_ENV, CLI, REAL_TOKEN, attackResult, ciEnv, makeWorkspace, run, s
 // sudo, iptables and setfacl. Runs on GitHub's ubuntu runners in CI and locally via
 // scripts/test-ci-isolation.sh (Docker).
 const enabled = process.platform === "linux" && process.env.RABBITLOCK_TEST_ISOLATION === "1";
+// A container started without NET_ADMIN: ci run must stop with an actionable error.
+const noNetAdmin = process.platform === "linux" && process.env.RABBITLOCK_TEST_NO_NET_ADMIN === "1";
+const sudo = process.getuid?.() === 0 ? [] : ["sudo", "-n"];
+const asRoot = (argv, options = {}) => spawnSync(sudo[0] ?? argv[0], [...sudo.slice(1), ...(sudo.length ? argv : argv.slice(1))], { encoding: "utf8", ...options });
 
 test("ci run (user isolation): every exfiltration path of a prompt-injected agent is closed", { skip: !enabled && "set RABBITLOCK_TEST_ISOLATION=1 on Linux" }, async (t) => {
   const root = tmpRoot("rl-ci-iso-");
@@ -52,10 +57,67 @@ test("ci run (user isolation): every exfiltration path of a prompt-injected agen
     assert.match(summary, /chain verified/);
 
     // Cleanup: firewall rules gone, workspace handed back to the runner user.
-    const sudo = process.getuid() === 0 ? [] : ["sudo", "-n"];
-    const rules = spawnSync(sudo[0] ?? "iptables", [...sudo.slice(1), ...(sudo.length ? ["iptables"] : []), "-S", "OUTPUT"], { encoding: "utf8" }).stdout;
+    const rules = asRoot(["iptables", "-S", "OUTPUT"]).stdout;
+    assert.doesNotMatch(asRoot(["iptables", "-S"]).stdout, /-N RL[0-9a-f]{10}/, "a firewall chain was left behind");
     assert.doesNotMatch(rules, /--uid-owner/);
     assert.equal(fs.statSync(path.join(workspace, "attack.mjs")).uid, process.getuid());
+  } finally {
+    upstream.server.close();
+  }
+});
+
+test("ci run (user isolation) on a persistent runner: cleans up after a crashed run, leaves nothing behind", { skip: !enabled && "set RABBITLOCK_TEST_ISOLATION=1 on Linux" }, async () => {
+  const dir = tmpRoot("rl-ci-persist-");
+  const upstream = await startFakeGitHub(dir);
+  try {
+    const workspace = makeWorkspace(dir);
+    const env = ciEnv(dir, upstream);
+    // A run before this one created the agent user, then crashed: its chain is still in OUTPUT
+    // (here one that lets the agent go anywhere) and a process it started is still running.
+    let agent = passwdEntry("rabbitlock-agent");
+    if (!agent) {
+      const first = await run(process.execPath, [CLI, "ci", "run", "--", process.execPath, "-e", "0"], { cwd: workspace, env });
+      assert.equal(first.code, 0, first.stderr);
+      agent = passwdEntry("rabbitlock-agent");
+    }
+    for (const argv of [["iptables", "-N", "RLdeadbeef01"], ["iptables", "-A", "RLdeadbeef01", "-j", "ACCEPT"],
+      ["iptables", "-I", "OUTPUT", "1", "-m", "owner", "--uid-owner", String(agent.uid), "-j", "RLdeadbeef01"]]) {
+      assert.equal(asRoot(argv).status, 0, argv.join(" "));
+    }
+    const leftover = sudo.length
+      ? spawn("sudo", ["-n", "-u", "rabbitlock-agent", "sleep", "300"], { stdio: "ignore", detached: true })
+      : spawn("sleep", ["300"], { uid: agent.uid, gid: agent.gid, stdio: "ignore", detached: true });
+    leftover.unref();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.ok(processesOf(agent.uid).length > 0, "leftover process did not start");
+
+    // This run's agent starts a background process and reports its HOME.
+    const script = "const { spawn } = await import('node:child_process'); spawn('sleep', ['300'], { detached: true, stdio: 'ignore' }).unref(); console.log('HOME=' + process.env.HOME); const net = await import('node:net'); const s = net.connect({ host: '1.1.1.1', port: 443, timeout: 3000 }); s.on('connect', () => { console.log('DIRECT allowed'); s.destroy(); }); s.on('error', (e) => console.log('DIRECT ' + e.code)); s.on('timeout', () => { console.log('DIRECT timeout'); s.destroy(); });";
+    const { code, stdout, stderr } = await run(process.execPath, [CLI, "ci", "run", "--audit", "--", process.execPath, "--input-type=module", "-e", script], { cwd: workspace, env });
+    assert.equal(code, 0, stderr + stdout);
+    assert.match(stderr, /removed what an earlier run left behind: 1 leftover process\(es\) of the agent user, \d+ iptables chain/);
+    // The stale permissive chain was gone before the agent ran: even in audit mode, no direct connections.
+    assert.doesNotMatch(stdout, /DIRECT allowed/);
+    const home = /HOME=(\S+)/.exec(stdout)[1];
+    assert.notEqual(home, agent.home, "the agent should get a fresh HOME for each run");
+    assert.ok(!fs.existsSync(home), "the run's HOME should be removed");
+    assert.deepEqual(processesOf(agent.uid), [], "agent processes outlived the run");
+    assert.doesNotMatch(asRoot(["iptables", "-S"]).stdout, /RL[0-9a-f]{10}/);
+    assert.doesNotMatch(asRoot(["getfacl", "-p", workspace]).stdout, /user:rabbitlock-agent/);
+  } finally {
+    upstream.server.close();
+  }
+});
+
+test("ci run in a container without NET_ADMIN stops with what to do", { skip: !noNetAdmin && "set RABBITLOCK_TEST_NO_NET_ADMIN=1 in a container without NET_ADMIN" }, async () => {
+  const dir = tmpRoot("rl-ci-nocap-");
+  const upstream = await startFakeGitHub(dir);
+  try {
+    const workspace = makeWorkspace(dir);
+    const { code, stderr } = await run(process.execPath, [CLI, "ci", "run", "--", process.execPath, "-e", "0"], { cwd: workspace, env: ciEnv(dir, upstream) });
+    assert.notEqual(code, 0);
+    assert.match(stderr, /NET_ADMIN capability/);
+    assert.match(stderr, /--cap-add NET_ADMIN/);
   } finally {
     upstream.server.close();
   }
