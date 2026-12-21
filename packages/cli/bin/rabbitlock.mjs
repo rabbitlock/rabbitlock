@@ -35,6 +35,7 @@ import { EXPORT_FORMATS, exportReceipts } from "../src/receipt-export.mjs";
 import { runBrokered } from "../src/run.mjs";
 import { runCiGuard } from "../src/ci.mjs";
 import { ciSubcommand, loadCiPolicyText, verifyOffline } from "../src/ci-commands.mjs";
+import { connectCloud, parseTokenPermissionsFlag, resolveCloudPolicy } from "../src/ci-cloud.mjs";
 import { SANDBOX_MODES } from "../src/sandbox.mjs";
 
 const HELP = `rabbitlock - secrets your AI agents can use but can't steal
@@ -66,10 +67,13 @@ Usage:
   rabbitlock policy migrate            Upgrade the policy to version 2
   rabbitlock run [--sandbox auto|on|off] [--quiet] -- CMD...
                                       Run an agent with brokered credentials
-  rabbitlock ci run [--receipts PATH] [--isolation user|none] [--env NAME]... [--audit] -- CMD...
+  rabbitlock ci run [--receipts PATH] [--isolation user|none] [--env NAME]... [--audit]
+                [--cloud [--github-token-permissions contents:read,...]] -- CMD...
                                       CI (Linux runners): run an agent as an unprivileged user whose
-                                      network only reaches RabbitLock; secrets come from the environment
-                                      (--audit: block nothing the policy would block, record it instead)
+                                      network only reaches RabbitLock; secrets come from the environment.
+                                      --audit: block nothing the policy would block, record it instead
+                                      --cloud: enforce the org policy, mint a short-lived GITHUB_TOKEN
+                                      and upload receipts (needs \`permissions: id-token: write\`)
   rabbitlock ci policy --from-receipts FILE [--policy CURRENT] [--out FILE]
                                       Write the tightest policy that allows what a recorded run did
   rabbitlock ci init --agent claude-code|codex|gemini-cli|opencode|aider [--force]
@@ -460,7 +464,7 @@ async function main(argv) {
 
     case "ci": {
       if ((args[0] === "policy" || args[0] === "init") && separator === -1) return ciSubcommand(args, { policyPath });
-      const usage = "Usage: rabbitlock ci run [--policy PATH] [--receipts PATH] [--isolation user|none] [--user NAME] [--env NAME]... [--audit] [--quiet] -- CMD [ARGS...]";
+      const usage = "Usage: rabbitlock ci run [--policy PATH] [--receipts PATH] [--isolation user|none] [--user NAME] [--env NAME]... [--audit] [--cloud [--github-token-permissions NAME:LEVEL,...]] [--quiet] -- CMD [ARGS...]";
       if (args.shift() !== "run" || separator === -1 || passthrough.length === 0) throw new Error(usage);
       const envNames = [];
       while (args.includes("--env")) {
@@ -473,13 +477,23 @@ async function main(argv) {
       const user = takeFlag(args, "--user");
       const quiet = takeBool(args, "--quiet");
       const audit = takeBool(args, "--audit");
+      const useCloud = takeBool(args, "--cloud");
+      const hasPermissions = args.includes("--github-token-permissions");
+      const tokenPermissions = hasPermissions ? parseTokenPermissionsFlag(takeFlag(args, "--github-token-permissions")) : null;
+      if (tokenPermissions && !useCloud) throw new Error("--github-token-permissions needs --cloud.");
       if (args.length) throw new Error(`Unexpected arguments: ${args.join(" ")}\n${usage}`);
-      // CI policies name the current repository as ${GITHUB_REPOSITORY} so one file works in forks.
-      const file = findPolicy(policyPath ?? (fs.existsSync(".github/rabbitlock.yml") ? ".github/rabbitlock.yml" : undefined));
-      const policy = loadCiPolicyText(file);
+      // With --cloud a missing repository policy means: use the org policy.
+      const cloud = useCloud ? { ...(await connectCloud()), tokenPermissions } : null;
+      const repoPolicyFile = useCloud ? path.resolve(policyPath ?? ".github/rabbitlock.yml") : null;
+      let policy = null;
+      if (!useCloud || fs.existsSync(repoPolicyFile)) {
+        // CI policies name the current repository as ${GITHUB_REPOSITORY} so one file works in forks.
+        policy = loadCiPolicyText(repoPolicyFile ?? findPolicy(policyPath ?? (fs.existsSync(".github/rabbitlock.yml") ? ".github/rabbitlock.yml" : undefined)));
+      }
+      if (cloud) ({ policy, note: cloud.note } = resolveCloudPolicy(cloud.org, policy));
       const [cmd, ...cmdArgs] = passthrough;
       const { exitCode } = await runCiGuard(policy, cmd, cmdArgs, {
-        isolation, receiptsPath, envNames, quiet, audit, ...(user && { user }),
+        isolation, receiptsPath, envNames, quiet, audit, ...(user && { user }), ...(cloud && { cloud }),
       });
       return exitCode;
     }

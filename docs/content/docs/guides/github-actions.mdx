@@ -93,6 +93,9 @@ secrets:
 | `isolation` | `user` | `user` runs the agent as `rabbitlock-agent` behind the firewall. `none` runs it as the runner user without a firewall; for testing only. |
 | `audit` | `"false"` | `"true"` runs in [audit mode](#fit-the-policy-to-your-workflow): nothing the policy would block is blocked; it's recorded instead. |
 | `upload-receipts` | `true` | Upload the signed receipts, with their public key and checkpoint, as a workflow artifact. |
+| `cloud` | `false` | `true`: enforce the org policy, allow passkey approvals and minted tokens, and upload the receipts to RabbitLock. Needs `permissions: id-token: write` and the RabbitLock GitHub App. See [Organizations](/guides/organizations). |
+| `github-token-permissions` | `""` | With `cloud: true`: mint a short-lived `GITHUB_TOKEN` for this job with these permissions, for example `contents:read,pull_requests:write`, instead of using the step's. |
+| `github-token` | `${{ github.token }}` | The token the guard, not the agent, uses to post and read [approval comments](/guides/approvals#pr-or-issue-comment). Needs `pull-requests: write` or `issues: write`. |
 
 | Output | Meaning |
 | --- | --- |
@@ -108,7 +111,9 @@ The [policy file](/reference/policy) lists every secret the agent may use. For e
 - **`hosts`**: where it may be sent. Required.
 - **`requests`**: which methods and paths on those hosts. Optional; without it, any request to an allowed host gets the secret.
 - **`inject`**: where in the request the placeholder is swapped for the real value. Default `[header]`.
-- **`approval`**: leave it at `never` in CI. There's no approver in CI yet, so `once` and `every` are always denied.
+- **`approval`**: `once` or `every` holds the request until someone approves it from a comment on the PR or issue, or on the passkey page. See [Approvals in CI](/guides/approvals#in-ci).
+
+The top-level **`approvals`** block picks the channel, the timeout, and whether requests the `requests` rules block may be approved too (`out_of_policy: ask`). Without it, runs started by a PR or issue ask there, and other runs deny.
 
 The top-level **`egress`** list names hosts the agent may reach *without* a secret, such as a package registry. The secrets' own hosts are always reachable. In `ci run`, leaving `egress` out means the same as `egress: []`: every other host is blocked.
 
@@ -211,7 +216,8 @@ Before starting, `ci run` scans the workspace (skipping `node_modules` and `.git
 - the agent's exit code
 - secret uses allowed, and blocked (wrong host, method or path)
 - connections blocked because the host isn't allowed
-- approvals denied
+- approvals denied, and a table of every approval decision with its approver and link
+- with `cloud: true`: which policy applied, the minted token's permissions and expiry, and a link to the uploaded run
 - real values removed from responses
 - the receipt check (`N signed, chain verified`), the receipt signing public key and the checkpoint (head hash and count)
 - a table of up to 50 blocked requests, with the decision, the secret and the request
@@ -244,7 +250,10 @@ It fails if any line was edited, removed, added or reordered.
 | `rabbitlock-agent is in privileged group(s) …` or `has sudo rights` | A user with that name already exists with privileges. Remove it, or pass another name with `rabbitlock ci run --user`. |
 | The agent's tool fails with a proxy `CONNECT` error or `403` | The host isn't allowed. The summary lists it as `blocked_egress`. Add it to `egress`, or to a secret's `hosts`. |
 | `403` with `RabbitLock: NAME is not allowed for this method or path` | Add a `requests` rule, if the agent should be allowed to do it. |
-| `403` with `RabbitLock: use of NAME was not approved` | The secret has `approval: once` or `every`. CI has no approver yet; use `never`. |
+| `403` with `RabbitLock: use of NAME was not approved` | An approver denied it, nobody answered in time, or nobody could be asked (a run not started by a PR or issue, without `approvals.channel: rabbitlock`). The summary's approvals table and the `denied_approval` receipt say which. |
+| `denied_approval` with reason `comment_failed` | The guard couldn't comment on the PR or issue. Add `pull-requests: write` (PRs) or `issues: write` (issues) to the workflow's `permissions:`. |
+| `RabbitLock cloud features need the workflow's OIDC token` | With `cloud: true`, add `id-token: write` to the workflow's `permissions:`. |
+| `The repository policy is wider than the org policy` | Narrow the listed fields, or change the org policy. See [Tightening rules](/guides/organizations#tightening-rules). |
 | `tls: failed to verify certificate` or `self-signed certificate in certificate chain` | The tool ignores the CA variables RabbitLock sets. Point it at `$SSL_CERT_FILE`. |
 | A request hangs or fails on an allowed host | The client may need HTTP/2 or WebSockets, which aren't intercepted. See [Limits](/reference/limits). |
 

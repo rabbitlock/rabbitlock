@@ -4,7 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { createApprovalGate } from "./approval.mjs";
+import { approvalsSummary, createCiApprovals } from "./ci-approvals.mjs";
+import { cloudSummary, mintGithubToken, uploadRunReceipts } from "./ci-cloud.mjs";
 import { createContextFactory, loadLocalCA } from "./ca.mjs";
 import { auditPolicy, auditReceipts } from "./ci-audit.mjs";
 import {
@@ -173,7 +174,7 @@ function cell(value) {
 }
 
 /** Markdown for the GitHub job summary. */
-export function summarize(entries, { command: fullCommand, isolation, user, exitCode, verified, signingKey, receiptsPath, audit = false, checkpoint = null }) {
+export function summarize(entries, { command: fullCommand, isolation, user, exitCode, verified, signingKey, receiptsPath, audit = false, checkpoint = null, extra = [] }) {
   const command = fullCommand.length > 100 ? `${fullCommand.slice(0, 99)}…` : fullCommand;
   const blocked = entries.filter((entry) => entry.decision.startsWith("blocked_") || entry.decision === "denied_approval");
   const lines = [
@@ -210,7 +211,7 @@ export function summarize(entries, { command: fullCommand, isolation, user, exit
       "",
     );
   }
-  lines.push(`Receipts: \`${receiptsPath}\``, "");
+  lines.push(...extra, `Receipts: \`${receiptsPath}\``, "");
   if (checkpoint) {
     const file = path.basename(receiptsPath);
     lines.push(`Verify the downloaded artifact: \`rabbitlock receipts verify --key ${signingKey} --checkpoint ${checkpoint.head} --count ${checkpoint.count} ${file}\``, "");
@@ -244,7 +245,7 @@ function shareFile(source, dir, name) {
 
 export async function runCiGuard(policy, command, args, {
   isolation = "user", receiptsPath, summaryPath = process.env.GITHUB_STEP_SUMMARY, envNames = [],
-  user = AGENT_USER, cwd = process.cwd(), quiet = false, audit = false,
+  user = AGENT_USER, cwd = process.cwd(), quiet = false, audit = false, cloud = null,
 } = {}) {
   if (!ISOLATION_MODES.includes(isolation)) throw new Error(`--isolation must be ${ISOLATION_MODES.join(" or ")}`);
   const host = isolation === "user" ? preflight(user) : null;
@@ -252,11 +253,14 @@ export async function runCiGuard(policy, command, args, {
   if (badEnv.length) throw new Error(`--env cannot pass ${badEnv.join(", ")}.`);
 
   const names = Object.keys(policy.secrets);
-  const missing = names.filter((name) => !process.env[name]);
+  // --cloud: { client, note, tokenPermissions }. A minted token replaces the step's GITHUB_TOKEN.
+  const minting = Boolean(cloud?.tokenPermissions);
+  const missing = names.filter((name) => !process.env[name] && !(minting && name === "GITHUB_TOKEN"));
   if (missing.length) {
     throw new Error(`Policy lists secrets that are not set in this step's environment: ${missing.join(", ")}.`);
   }
-  const values = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  const minted = minting ? await mintGithubToken(cloud.client, cloud.tokenPermissions, { names }) : null;
+  const values = Object.fromEntries(names.map((name) => [name, minted && name === "GITHUB_TOKEN" ? minted.token : process.env[name]]));
   const workspace = fs.realpathSync(cwd);
 
   if (persistedGitCredentials(workspace)) {
@@ -292,16 +296,21 @@ export async function runCiGuard(policy, command, args, {
   // Audit mode: the proxy enforces hosts and inject only; the receipts say what the policy would have blocked.
   const receipt = audit ? auditReceipts(policy, placeholders, writeReceipt) : writeReceipt;
   const enforced = audit ? auditPolicy(policy) : policy;
-  const noApprover = () => ({ channel: "ci", result: "deny", reason: "no_approver_in_ci" });
+  const log = (message) => !quiet && process.stderr.write(`rabbitlock: ${message}\n`);
+  const approvals = createCiApprovals(enforced, {
+    cloud: cloud?.client, values, workspace, record: receipt, log,
+    notice: (message) => process.stdout.write(`::notice title=RabbitLock approval needed::${message.replace(/[\r\n%]/g, " ")}\n`),
+  });
   const proxy = await startProxy({
     policy: enforced,
     placeholders,
     values,
     contextFor: createContextFactory(loaded),
-    approvalGate: createApprovalGate(enforced, noApprover, { channel: "ci", record: receipt }),
+    approvalGate: approvals.gate,
     receipt,
     egress: audit ? null : policy.egress ?? [],
     recordEgress: audit,
+    approveOutOfPolicy: !audit && approvals.outOfPolicy === "ask" && approvals.channel !== null,
   });
   const port = Number(new URL(proxy.url).port);
 
@@ -336,10 +345,11 @@ export async function runCiGuard(policy, command, args, {
     }
 
     const env = buildCiEnv(process.env, {
-      names: envNames, placeholders, values, proxyUrl: proxy.url, ca, home: agent.home,
+      // Tokens only the guard uses (the job token for approval comments, a replaced step token) are never passed either.
+      names: envNames, placeholders, values: { ...values, _GUARD_TOKEN: process.env.RABBITLOCK_GITHUB_TOKEN ?? "", _STEP_TOKEN: process.env.GITHUB_TOKEN ?? "" }, proxyUrl: proxy.url, ca, home: agent.home,
       user: isolation === "user" ? user : os.userInfo().username, eventPath, session, isolation,
     });
-    receipt({ decision: "session_start", secrets: names, command, sandbox: isolation === "user" ? "ci-user" : "none", approvalChannel: "ci", ...(audit && { audit: true }) });
+    receipt({ decision: "session_start", secrets: names, command, sandbox: isolation === "user" ? "ci-user" : "none", approvalChannel: approvals.channel ?? "ci", ...(audit && { audit: true }) });
     if (!quiet) {
       process.stderr.write(`rabbitlock: guarding \`${commandLine}\` (isolation: ${isolation}${audit ? ", AUDIT MODE: nothing the policy would block is blocked" : ""}) with ${names.length} secret(s) [${names.join(", ")}]\n`);
     }
@@ -387,8 +397,11 @@ export async function runCiGuard(policy, command, args, {
     if (!quiet) process.stderr.write(`rabbitlock: could not write the receipt checkpoint files: ${err.message}\n`);
   }
   const entries = readReceipts(receipts).filter((entry) => entry.session === session);
-  const summary = summarize(entries, { command: commandLine, isolation, user, exitCode, verified, signingKey, receiptsPath: receipts, audit, checkpoint });
+  const upload = cloud ? await uploadRunReceipts(cloud.client, { receiptsPath: receipts, signingKey }) : null;
+  if (upload?.error) process.stdout.write(`::warning title=RabbitLock::Receipts were not uploaded: ${upload.error.replace(/[\r\n%]/g, " ")}\n`);
+  const extra = [...approvalsSummary(entries, approvals), ...cloudSummary({ note: cloud?.note, minted, upload })];
+  const summary = summarize(entries, { command: commandLine, isolation, user, exitCode, verified, signingKey, receiptsPath: receipts, audit, checkpoint, extra });
   if (summaryPath) fs.appendFileSync(summaryPath, `${summary}\n`);
   if (!quiet) process.stderr.write(`${summary}\n`);
-  return { exitCode, receipts, entries, verified, signingKey, checkpoint };
+  return { exitCode, receipts, entries, verified, signingKey, checkpoint, upload };
 }

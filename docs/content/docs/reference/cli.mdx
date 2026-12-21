@@ -20,7 +20,7 @@ Global option: `--policy PATH` uses a specific policy file. Without it, RabbitLo
 
 ```bash
 rabbitlock ci run [--policy PATH] [--receipts PATH] [--isolation user|none] [--user NAME] \
-  [--env NAME]... [--audit] [--quiet] -- <command> [args...]
+  [--env NAME]... [--audit] [--cloud [--github-token-permissions NAME:LEVEL,...]] [--quiet] -- <command> [args...]
 ```
 
 Runs an AI agent on a CI runner with secrets it can use but can't steal. The [GitHub Action](/guides/github-actions) wraps it. How it works: [CI isolation](/concepts/ci-isolation).
@@ -33,6 +33,8 @@ Runs an AI agent on a CI runner with secrets it can use but can't steal. The [Gi
 | `--user` | `rabbitlock-agent` | The agent user. Created if it doesn't exist; refused if it has sudo rights or is in a privileged group |
 | `--env NAME` | none | Pass a non-secret variable to the agent. Repeat it, or separate names with commas. `ACTIONS_*`, `INPUT_*`, `RABBITLOCK_*`, `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_OUTPUT`, `GITHUB_STATE`, `GITHUB_STEP_SUMMARY` and `GITHUB_EVENT_PATH` are refused |
 | `--audit` | off | Audit mode: block nothing the policy would block, and record it instead. See [Audit mode](#audit-mode) |
+| `--cloud` | off | Connect to RabbitLock with the job's OIDC token (needs `permissions: id-token: write`): enforce the org policy, allow `approvals.channel: rabbitlock`, and upload the receipts at the end. See [Organizations](/guides/organizations) |
+| `--github-token-permissions` | none | With `--cloud`: mint a short-lived token for this repository with these permissions, for example `contents:read,pull_requests:write`, and use it as `GITHUB_TOKEN`'s real value |
 | `--quiet` | off | Don't print the start line and summary to standard error |
 
 The `--` and a command are required.
@@ -41,7 +43,8 @@ The `--` and a command are required.
 - **Requirements** with `--isolation user`: Linux; root, or passwordless sudo; `iptables` with the owner match; `ip6tables` unless IPv6 is disabled; `setfacl`; `useradd` or BusyBox `adduser`. In a container, the `NET_ADMIN` capability. Details: [Self-hosted runners](/guides/self-hosted-runners).
 - **Refuses to start** if `.git/config` holds a persisted checkout credential, or a workspace file contains a real secret value.
 - **`egress`** unset in the policy means only the secrets' hosts are reachable.
-- **Approvals** (`approval: once` or `every`) are denied, with reason `no_approver_in_ci`.
+- **Approvals** (`approval: once` or `every`, and with `approvals.out_of_policy: ask` requests the `requests` rules block) are held until someone answers on the PR or issue, or on the passkey page. Without a PR, an issue or `approvals.channel: rabbitlock`, they're denied with reason `no_approver_in_ci`. See [Approvals in CI](/guides/approvals#in-ci).
+- **`--cloud`**: with a policy file (`--policy`, default `.github/rabbitlock.yml`), it must be within the org policy, or `ci run` stops listing the violations; without one, the org policy applies. A failed receipt upload is a warning, not a failure.
 - **Before the agent starts**, it removes what a crashed earlier run may have left on a persistent runner: processes of the agent user, and RabbitLock firewall chains.
 - **Afterwards** it kills any process the agent left running, removes the firewall rules and the agent's workspace ACLs, deletes the agent's per-run `HOME`, verifies the receipt chain, writes `<receipts>.pub` and `<receipts>.checkpoint.json` next to the receipts, and appends a summary to `$GITHUB_STEP_SUMMARY` (if set) and standard error. The summary includes the signing public key and the checkpoint, for [offline verification](#receipts).
 

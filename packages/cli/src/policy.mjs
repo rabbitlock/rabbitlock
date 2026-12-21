@@ -93,6 +93,77 @@ function parseRule(rule, label, errors, { version }) {
   return parsed;
 }
 
+const TOP_LEVEL_FIELDS = ["version", "project", "recipients", "secrets_file", "receipts", "egress", "secrets", "approvals"];
+/** Keys only the org policy (`rabbitlock/policy.yml` in the org's `.github` repository) may set. */
+export const ORG_FIELDS = ["github_token", "approvers", "required"];
+export const CI_APPROVAL_CHANNELS = ["github-comment", "rabbitlock"];
+const MAX_APPROVAL_TIMEOUT = 6 * 3600;
+
+/** "10m", "90s", "1h" or a number of seconds. */
+export function parseDuration(value) {
+  const match = /^([1-9][0-9]*)(s|m|h)?$/.exec(typeof value === "number" ? String(value) : String(value ?? "").trim());
+  if (!match) return NaN;
+  return Number(match[1]) * { s: 1, m: 60, h: 3600 }[match[2] ?? "s"];
+}
+
+/** `approvals:` (CI): who answers a request that needs approval, how long they have, and whether out-of-policy requests may be asked about. */
+function parseApprovals(value, errors) {
+  if (value === undefined) return null;
+  if (!requireMap(value, ["channel", "timeout", "out_of_policy"], "approvals", errors)) return null;
+  const { channel = null, timeout = "10m", out_of_policy: outOfPolicy = "deny" } = value;
+  if (channel !== null && !CI_APPROVAL_CHANNELS.includes(channel)) errors.push(`approvals.channel must be ${CI_APPROVAL_CHANNELS.join(" or ")}`);
+  const timeoutSeconds = parseDuration(timeout);
+  if (!(timeoutSeconds >= 1 && timeoutSeconds <= MAX_APPROVAL_TIMEOUT)) errors.push("approvals.timeout must be a duration such as 90s, 10m or 1h, at most 6h");
+  if (!["ask", "deny"].includes(outOfPolicy)) errors.push("approvals.out_of_policy must be ask or deny");
+  return { channel, timeoutSeconds, outOfPolicy };
+}
+
+const LOGIN_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+const TEAM_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/;
+const TOKEN_PERMISSION_PATTERN = /^[a-z][a-z_]*$/;
+export const TOKEN_PERMISSION_LEVELS = ["read", "write"];
+
+function parseNames(value, label, pattern, errors) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.some((name) => typeof name !== "string" || !pattern.test(name))) {
+    errors.push(`${label} must be a list of names`);
+    return [];
+  }
+  return value;
+}
+
+export function parseTokenPermissions(value, label, errors) {
+  if (!isMap(value) || Object.keys(value).length === 0) {
+    errors.push(`${label} must be a non-empty map of permission: read|write`);
+    return {};
+  }
+  for (const [name, level] of Object.entries(value)) {
+    if (!TOKEN_PERMISSION_PATTERN.test(name) || !TOKEN_PERMISSION_LEVELS.includes(level)) {
+      errors.push(`${label}.${name} must be read or write`);
+    }
+  }
+  return { ...value };
+}
+
+function parseOrgSettings(raw, errors) {
+  let githubToken = null;
+  if (raw.github_token !== undefined && requireMap(raw.github_token, ["permissions"], "github_token", errors)) {
+    githubToken = { permissions: parseTokenPermissions(raw.github_token.permissions, "github_token.permissions", errors) };
+  }
+  let approvers = null;
+  if (raw.approvers !== undefined && requireMap(raw.approvers, ["codeowners", "teams", "users"], "approvers", errors)) {
+    const { codeowners = false } = raw.approvers;
+    if (typeof codeowners !== "boolean") errors.push("approvers.codeowners must be true or false");
+    approvers = {
+      codeowners: codeowners === true,
+      teams: parseNames(raw.approvers.teams, "approvers.teams", TEAM_PATTERN, errors),
+      users: parseNames(raw.approvers.users, "approvers.users", LOGIN_PATTERN, errors),
+    };
+  }
+  if (raw.required !== undefined && typeof raw.required !== "boolean") errors.push("required must be true or false");
+  return { githubToken, approvers, required: raw.required === true };
+}
+
 export function findPolicy(explicitPath, cwd = process.cwd()) {
   if (explicitPath) {
     return path.resolve(cwd, explicitPath);
@@ -115,16 +186,17 @@ export function findPolicy(explicitPath, cwd = process.cwd()) {
  * Parses and validates the agent policy. Unknown or malformed entries are errors:
  * a typo in a host list must never silently widen or drop protection.
  */
-export function parsePolicy(text, policyPath) {
+export function parsePolicy(text, policyPath, { org = false } = {}) {
   const doc = YAML.parseDocument(text);
   const diagnostics = [...doc.errors, ...doc.warnings];
   if (diagnostics.length) throw new Error(`Invalid policy ${policyPath}: ${diagnostics[0].message}`);
   const parsed = doc.contents === null ? {} : doc.toJS();
   const baseDir = path.dirname(policyPath);
   const errors = [];
-  const raw = requireMap(parsed, ["version", "project", "recipients", "secrets_file", "receipts", "egress", "secrets"], "policy", errors)
-    ? parsed
-    : {};
+  const raw = requireMap(parsed, [...TOP_LEVEL_FIELDS, ...ORG_FIELDS], "policy", errors) ? parsed : {};
+  if (!org) {
+    for (const field of ORG_FIELDS) if (raw[field] !== undefined) errors.push(`${field} is only allowed in the org policy`);
+  }
   const version = raw.version === undefined ? 1 : raw.version;
   if (version !== 1 && version !== 2) errors.push("version must be 1 or 2");
   for (const field of ["secrets_file", "receipts"]) {
@@ -172,6 +244,8 @@ export function parsePolicy(text, policyPath) {
 
   // Hosts that non-secret traffic may reach. Unset: any host (laptop default; \`ci run\` denies all).
   const egress = raw.egress === undefined ? null : parseHosts(raw.egress, "egress", errors, { allowEmpty: true });
+  const approvals = parseApprovals(raw.approvals, errors);
+  const orgSettings = org ? parseOrgSettings(raw, errors) : undefined;
 
   if (errors.length > 0) {
     throw new Error(`Invalid policy ${policyPath}:\n  - ${errors.join("\n  - ")}`);
@@ -204,6 +278,8 @@ export function parsePolicy(text, policyPath) {
     recipientEntries,
     egress,
     secrets,
+    approvals,
+    ...(org && { org: orgSettings }),
   };
 }
 
@@ -282,4 +358,87 @@ secrets: {}
 #     approval: once
 #     inject: [header]       # where the real value may go: header (default), url, body
 `;
+}
+
+const APPROVAL_RANK = { never: 0, once: 1, every: 2 };
+
+/** Whether every host `inner` matches is also matched by `outer` (exact names and `*.` wildcards). */
+export function hostPatternCovers(outer, inner) {
+  if (outer === inner) return true;
+  if (!outer.startsWith("*.")) return false;
+  const suffix = outer.slice(1);
+  return inner.startsWith("*.") ? inner.slice(1).endsWith(suffix) : hostMatches(outer, inner);
+}
+
+function pathStem(prefix) {
+  return prefix.endsWith("/") ? prefix : `${prefix}/`;
+}
+
+/** Whether every path a repo request matches is also matched by an org request's path rule. */
+function pathCovered(org, repo) {
+  if (org.path === undefined && org.path_prefix === undefined) return true;
+  if (org.path !== undefined) return repo.path === org.path;
+  const inner = repo.path ?? repo.path_prefix;
+  if (inner === undefined) return false;
+  return inner === org.path_prefix || inner.startsWith(pathStem(org.path_prefix));
+}
+
+function describeRequest({ methods, path: exact, path_prefix: prefix }) {
+  const where = exact !== undefined ? `path ${exact}` : prefix !== undefined ? `path_prefix ${prefix}` : "any path";
+  return `${methods ? methods.join("|") : "any method"} ${where}`;
+}
+
+/**
+ * Lists the ways a repository policy is wider than the org policy (empty: it only tightens).
+ * Every repo secret must exist in the org policy, its hosts must be covered by the org's, its
+ * requests (method by method) by an org request when the org restricts requests, its inject
+ * locations by the org's, and its approval may not be weaker (never < once < every). Repo egress
+ * must be covered by org egress when the org sets egress.
+ * Beyond the cloud contract: `approvals.out_of_policy: ask` needs the org policy to allow it too.
+ */
+export function policyWithin(org, repo) {
+  const violations = [];
+  for (const [name, rule] of Object.entries(repo.secrets)) {
+    const ceiling = org.secrets[name];
+    if (!ceiling) {
+      violations.push(`secrets.${name} is not in the org policy`);
+      continue;
+    }
+    for (const host of rule.hosts) {
+      if (!ceiling.hosts.some((pattern) => hostPatternCovers(pattern, host))) {
+        violations.push(`secrets.${name}.hosts: ${host} is not allowed by the org policy (${ceiling.hosts.join(", ")})`);
+      }
+    }
+    if (ceiling.requests?.length) {
+      if (!rule.requests?.length) {
+        violations.push(`secrets.${name}.requests: the org policy limits requests, so the repo policy must list requests within them`);
+      } else {
+        for (const request of rule.requests) {
+          for (const method of request.methods ?? [null]) {
+            const covered = ceiling.requests.some((allowed) =>
+              (!allowed.methods || (method !== null && allowed.methods.includes(method))) && pathCovered(allowed, request));
+            if (!covered) {
+              violations.push(`secrets.${name}.requests: ${describeRequest({ ...request, methods: method && [method] })} is not covered by an org request`);
+            }
+          }
+        }
+      }
+    }
+    const extraInject = rule.inject.filter((where) => !ceiling.inject.includes(where));
+    if (extraInject.length) violations.push(`secrets.${name}.inject: ${extraInject.join(", ")} is not allowed by the org policy (${ceiling.inject.join(", ")})`);
+    if (APPROVAL_RANK[rule.approval] < APPROVAL_RANK[ceiling.approval]) {
+      violations.push(`secrets.${name}.approval: ${rule.approval} is weaker than the org policy's ${ceiling.approval}`);
+    }
+  }
+  if (org.egress !== null && org.egress !== undefined) {
+    for (const host of repo.egress ?? []) {
+      if (!org.egress.some((pattern) => hostPatternCovers(pattern, host))) {
+        violations.push(`egress: ${host} is not in the org policy's egress`);
+      }
+    }
+  }
+  if (repo.approvals?.outOfPolicy === "ask" && org.approvals?.outOfPolicy !== "ask") {
+    violations.push("approvals.out_of_policy: ask is not allowed unless the org policy sets it");
+  }
+  return violations;
 }

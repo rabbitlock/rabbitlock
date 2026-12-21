@@ -21,7 +21,7 @@ description: What RabbitLock does not do today. Kept current, and every limit is
 | --- | --- | --- |
 | **Linux runners only** | macOS and Windows runners can't run the isolated agent user | Use an Ubuntu runner. `--isolation none` exists for testing only |
 | **Needs root or passwordless sudo, `iptables`, `setfacl`, and `NET_ADMIN` in containers** | Some self-hosted runners and containers lack them | GitHub-hosted runners have them; on self-hosted runners, see [Self-hosted runners](/guides/self-hosted-runners) |
-| **No approver in CI** | Secrets with `approval: once` or `every` are always denied | Use `approval: never` with narrow `requests` rules; CI approvals are planned |
+| **CI approvals need a PR, an issue or the cloud** | Runs not started by a pull request or issue have no one to comment to, so approvals deny unless `approvals.channel: rabbitlock` with `cloud: true` | Use the passkey page, or `approval: never` with narrow `requests` rules |
 | **World-readable files outside the workspace** | Files the runner user (or an earlier step) made world-readable are readable by the agent user | Don't write secrets to disk before the guard step; if you must, make them owner-only |
 | **Workspace scan bounds** | The pre-run scan skips `node_modules`, `.git` (except `.git/config`), files over 2 MiB and files past the first 20,000 | Keep secrets out of the workspace |
 | **Non-ephemeral self-hosted runners** | `ci run` kills leftover agent processes and gives each run a fresh `HOME`, but world-readable files earlier jobs left outside the workspace stay readable | Use ephemeral runners. See [Self-hosted runners](/guides/self-hosted-runners#ephemeral-and-persistent-runners) |

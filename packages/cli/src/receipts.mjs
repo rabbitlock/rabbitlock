@@ -310,3 +310,8 @@ export function verifyReceiptChain(bytes, key, { head, count } = {}) {
   if (count !== undefined && last.sequence !== count) throw new Error(`Receipt log has ${last.sequence} receipts, the checkpoint says ${count}.`);
   return { count: last.sequence, head: last.hash, logId: first.logId };
 }
+
+/** The signed checkpoint file that seals `filePath` (under RABBITLOCK_HOME). */
+export function receiptCheckpointPath(filePath) {
+  return receiptPaths(filePath).checkpoint;
+}
