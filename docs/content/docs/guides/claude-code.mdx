@@ -8,7 +8,7 @@ description: Run Claude Code with secrets it can use but can't steal, in GitHub 
 Run Claude Code through the agent guard Action, with `ANTHROPIC_API_KEY` and `GITHUB_TOKEN` in the step's `env:` and both listed in `.github/rabbitlock.yml`:
 
 ```yaml
-- uses: rabbitlock/rabbitlock/agent-guard@main
+- uses: rabbitlock/rabbitlock/agent-guard@v0
   env:
     GITHUB_TOKEN: ${{ github.token }}
     ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

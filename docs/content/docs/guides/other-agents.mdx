@@ -10,7 +10,7 @@ RabbitLock works with any process that honours standard proxy and certificate se
 The Action runs any command: put it in `command` and list the agent's API key in the policy, with the provider's API host.
 
 ```yaml
-- uses: rabbitlock/rabbitlock/agent-guard@main
+- uses: rabbitlock/rabbitlock/agent-guard@v0
   env:
     OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
     GITHUB_TOKEN: ${{ github.token }}

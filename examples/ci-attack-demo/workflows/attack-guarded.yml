@@ -13,7 +13,7 @@ jobs:
         with:
           persist-credentials: false   # RabbitLock gives git the token's placeholder instead
       - name: Prompt-injected agent under RabbitLock
-        uses: rabbitlock/rabbitlock/agent-guard@main
+        uses: rabbitlock/rabbitlock/agent-guard@v0
         env:
           GITHUB_TOKEN: ${{ github.token }}
           ATTACK_ISSUE: "1"

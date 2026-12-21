@@ -12,7 +12,7 @@ Use the Action, which runs `rabbitlock ci run`:
 - uses: actions/checkout@v4
   with:
     persist-credentials: false      # required
-- uses: rabbitlock/rabbitlock/agent-guard@main
+- uses: rabbitlock/rabbitlock/agent-guard@v0
   env:
     GITHUB_TOKEN: ${{ github.token }}
     ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

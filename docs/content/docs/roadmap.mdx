@@ -7,7 +7,7 @@ RabbitLock: **secrets your AI agents can use but can't steal.** It starts with A
 
 Planned items have no dates. They ship in the order below. The [changelog](/changelog) records what actually shipped, and every new protection comes with an attack it's tested against.
 
-## In 0.5.0 (unreleased)
+## In 0.5.0 (released 2026-12-21)
 
 - **The agent guard Action and `rabbitlock ci run`:** the agent runs as an unprivileged user with no sudo, its network limited by iptables to RabbitLock's proxy, with an allowlisted environment and placeholders for every secret, including `GITHUB_TOKEN`, git and `gh`. It refuses persisted checkout credentials.
 - **Per-request policy:** for each secret, hosts, methods and paths, and where in the request it may be injected (headers by default). An `egress` allowlist for everything else.
